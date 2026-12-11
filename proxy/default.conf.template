@@ -1,9 +1,16 @@
 server {
     listen 8080;
 
+    # Re-resolve api.anthropic.com via Docker's DNS instead of caching the
+    # address from nginx startup. After a power outage nginx can boot before
+    # upstream DNS is healthy and pin a bogus address (e.g. the router) forever.
+    resolver 127.0.0.11 valid=60s ipv6=off;
+    set $anthropic_upstream https://api.anthropic.com;
+
     location / {
-        proxy_pass https://api.anthropic.com;
+        proxy_pass $anthropic_upstream;
         proxy_ssl_server_name on;
+        proxy_ssl_name api.anthropic.com;
         proxy_set_header Host api.anthropic.com;
         proxy_set_header Authorization "Bearer ${CLAUDE_CODE_OAUTH_TOKEN}";
         proxy_buffering off;           # Required for SSE streaming
