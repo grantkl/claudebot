@@ -72,6 +72,11 @@ logger = logging.getLogger(__name__)
 # entire session lifetime so their tools are always available.
 _ALWAYS_ON_SERVERS: set[str] = {"memory", "deploy"}
 
+# Servers enabled for a message stay enabled for this many follow-up turns,
+# so short replies ("2", "yes", "do it") keep the tools the conversation
+# was already using instead of losing them to keyword classification.
+_STICKY_SERVER_TURNS = 5
+
 
 def _format_ask_user_question(tool_input: dict) -> str:
     """Render an AskUserQuestion tool input as Slack-friendly markdown.
@@ -109,6 +114,9 @@ class SessionEntry:
     enabled_servers: set[str] = field(default_factory=set)
     # The full set of MCP server names this session was created with.
     all_server_names: set[str] = field(default_factory=set)
+    # Turn counter and the last turn each server was requested, for stickiness.
+    turn: int = 0
+    server_last_needed: dict[str, int] = field(default_factory=dict)
     # User of the in-flight turn, visible to tool handlers via current_user_id().
     requester: _Requester = field(default_factory=_Requester)
 
@@ -446,7 +454,14 @@ class ClaudeManager:
                 entry.last_accessed = time.time()
 
                 # Sync enabled MCP servers to match what this message needs.
-                want = (needed_servers or set()) & entry.all_server_names
+                entry.turn += 1
+                needed = (needed_servers or set()) & entry.all_server_names
+                for name in needed:
+                    entry.server_last_needed[name] = entry.turn
+                want = {
+                    name for name, last in entry.server_last_needed.items()
+                    if entry.turn - last <= _STICKY_SERVER_TURNS
+                }
                 to_disable = entry.enabled_servers - want - _ALWAYS_ON_SERVERS
                 to_enable = want - entry.enabled_servers
                 for name in to_disable:
