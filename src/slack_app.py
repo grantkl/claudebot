@@ -65,7 +65,11 @@ _SERVER_KEYWORD_RULES: list[tuple[set[str], re.Pattern[str]]] = [
         re.IGNORECASE,
     )),
     ({"scheduler"}, re.compile(
-        r"\bschedule\b|\btask\b|\bcron\b|\breminder\b|\brecurring\b|\bremind\b",
+        r"\bschedul\w*|\btasks?\b|\bcron\b|\breminders?\b|\brecurring\b|\bremind\b"
+        r"|\broutines?\b|\bhourly\b|\bdaily\b|\bweekly\b|\bnightly\b|\bperiodic\w*"
+        r"|\bevery\s+(?:few\s+|other\s+|couple\s+(?:of\s+)?|\d+\s+)?"
+        r"(?:minutes?|mins?|hours?|hrs?|days?|nights?|weeks?|months?|morning|evening|weekday|weekend)s?\b"
+        r"|\b(?:alert|notify|ping)\s+me\b|\bkeep\s+(?:an\s+eye|checking|watching)\b",
         re.IGNORECASE,
     )),
     ({"flights", "flight_watch", "google_flights", "seats_aero"}, re.compile(

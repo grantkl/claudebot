@@ -1251,3 +1251,43 @@ def test_deploy_is_always_on():
     re-enable SDK-created MCP servers."""
     from src.claude_client import _ALWAYS_ON_SERVERS
     assert "deploy" in _ALWAYS_ON_SERVERS
+
+
+class TestStickyMcpServers:
+    """Servers enabled for a message stay on for a few follow-up turns."""
+
+    async def _send(self, manager, client, text, needed):
+        client.set_responses([
+            _FakeAssistantMessage(content=[_FakeTextBlock(text="ok")]),
+            _FakeResultMessage(),
+        ])
+        with patch("src.claude_client.ClaudeSDKClient", return_value=client):
+            await manager.send_message(
+                "t1", text, mcp_server_names={"scheduler", "sonos", "memory"},
+                needed_servers=needed,
+            )
+        return manager._sessions["t1"].enabled_servers
+
+    @pytest.mark.asyncio
+    async def test_short_followup_keeps_previous_servers(self):
+        manager = ClaudeManager(_make_config())
+        manager._mcp_servers = {"scheduler": "s", "sonos": "so", "memory": "m"}
+        client = _FakeClaudeSDKClient()
+        client.toggle_mcp_server = AsyncMock()
+        assert "scheduler" in await self._send(manager, client, "schedule it", {"scheduler", "memory"})
+        assert "scheduler" in await self._send(manager, client, "2", {"memory"})
+
+    @pytest.mark.asyncio
+    async def test_servers_expire_after_sticky_window(self):
+        from src.claude_client import _STICKY_SERVER_TURNS
+        manager = ClaudeManager(_make_config())
+        manager._mcp_servers = {"scheduler": "s", "sonos": "so", "memory": "m"}
+        client = _FakeClaudeSDKClient()
+        client.toggle_mcp_server = AsyncMock()
+        await self._send(manager, client, "schedule it", {"scheduler"})
+        for _ in range(_STICKY_SERVER_TURNS):
+            enabled = await self._send(manager, client, "ok", set())
+        assert "scheduler" in enabled
+        enabled = await self._send(manager, client, "ok", set())
+        assert "scheduler" not in enabled
+        client.toggle_mcp_server.assert_any_await("scheduler", enabled=False)

@@ -1028,6 +1028,29 @@ class TestWebullKeywordRouting:
         needed = classify_needed_servers(text)
         assert "webull" not in needed, f"did NOT expect 'webull' in needed_servers for: {text!r}"
 
+    @pytest.mark.parametrize("text", [
+        "How do we build a routine that checks the hotel every few hours?",
+        "If we have a bug in the scheduler we should fix that",
+        "schedule a check",
+        "run this every 3 hours",
+        "check prices daily",
+        "every weekend look for openings",
+        "alert me when it opens up",
+        "keep an eye on this",
+        "list my tasks",
+    ])
+    def test_recurring_phrases_route_to_scheduler(self, text):
+        assert "scheduler" in classify_needed_servers(text), text
+
+    @pytest.mark.parametrize("text", [
+        "hello world",
+        "what time is it",
+        "every one of them",
+        "turn on the lights",
+    ])
+    def test_non_recurring_phrases_do_not_route_to_scheduler(self, text):
+        assert "scheduler" not in classify_needed_servers(text), text
+
     @pytest.mark.asyncio
     async def test_superuser_options_message_routes_webull(self):
         """End-to-end: a superuser sending an options message has 'webull' in needed_servers."""
