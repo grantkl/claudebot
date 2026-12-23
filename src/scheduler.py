@@ -271,7 +271,6 @@ class TaskScheduler:
                 prompt,
                 model=task.model,
                 mcp_server_names=mcp_server_names,
-                needed_servers=mcp_server_names,
                 disallowed_tools=None if superuser else list(FILESYSTEM_TOOLS),
                 authorized=authorized,
                 superuser=superuser,

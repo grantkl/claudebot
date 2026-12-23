@@ -1245,49 +1245,23 @@ class TestRequesterIdentity:
             _current_user_id.reset(token)
 
 
-def test_deploy_is_always_on():
-    """Deploy MCP must stay enabled throughout the session — toggling it off
-    breaks the trigger_deploy tool because SDK toggle calls don't reliably
-    re-enable SDK-created MCP servers."""
-    from src.claude_client import _ALWAYS_ON_SERVERS
-    assert "deploy" in _ALWAYS_ON_SERVERS
-
-
-class TestStickyMcpServers:
-    """Servers enabled for a message stay on for a few follow-up turns."""
-
-    async def _send(self, manager, client, text, needed):
+class TestMcpServersStayConnected:
+    @pytest.mark.asyncio
+    async def test_all_allowed_servers_connected_and_never_toggled(self):
+        manager = ClaudeManager(_make_config())
+        manager._mcp_servers = {"scheduler": "s", "sonos": "so", "gmail": "g"}
+        client = _FakeClaudeSDKClient()
+        client.toggle_mcp_server = AsyncMock()
         client.set_responses([
             _FakeAssistantMessage(content=[_FakeTextBlock(text="ok")]),
             _FakeResultMessage(),
         ])
-        with patch("src.claude_client.ClaudeSDKClient", return_value=client):
+        with patch("src.claude_client.ClaudeSDKClient", return_value=client) as sdk_client:
             await manager.send_message(
-                "t1", text, mcp_server_names={"scheduler", "sonos", "memory"},
-                needed_servers=needed,
+                "t1", "kill this watch", mcp_server_names={"scheduler", "sonos"},
             )
-        return manager._sessions["t1"].enabled_servers
-
-    @pytest.mark.asyncio
-    async def test_short_followup_keeps_previous_servers(self):
-        manager = ClaudeManager(_make_config())
-        manager._mcp_servers = {"scheduler": "s", "sonos": "so", "memory": "m"}
-        client = _FakeClaudeSDKClient()
-        client.toggle_mcp_server = AsyncMock()
-        assert "scheduler" in await self._send(manager, client, "schedule it", {"scheduler", "memory"})
-        assert "scheduler" in await self._send(manager, client, "2", {"memory"})
-
-    @pytest.mark.asyncio
-    async def test_servers_expire_after_sticky_window(self):
-        from src.claude_client import _STICKY_SERVER_TURNS
-        manager = ClaudeManager(_make_config())
-        manager._mcp_servers = {"scheduler": "s", "sonos": "so", "memory": "m"}
-        client = _FakeClaudeSDKClient()
-        client.toggle_mcp_server = AsyncMock()
-        await self._send(manager, client, "schedule it", {"scheduler"})
-        for _ in range(_STICKY_SERVER_TURNS):
-            enabled = await self._send(manager, client, "ok", set())
-        assert "scheduler" in enabled
-        enabled = await self._send(manager, client, "ok", set())
-        assert "scheduler" not in enabled
-        client.toggle_mcp_server.assert_any_await("scheduler", enabled=False)
+        options = sdk_client.call_args.kwargs["options"]
+        # Limited to the tier's servers, with schemas deferred via tool search.
+        assert options.mcp_servers == {"scheduler": "s", "sonos": "so"}
+        assert options.env["ENABLE_TOOL_SEARCH"] == "true"
+        client.toggle_mcp_server.assert_not_awaited()

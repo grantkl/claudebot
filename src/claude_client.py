@@ -68,15 +68,6 @@ from .error_utils import PartialTurnError, classify_error
 
 logger = logging.getLogger(__name__)
 
-# MCP servers that should never be toggled off.  They stay enabled for the
-# entire session lifetime so their tools are always available.
-_ALWAYS_ON_SERVERS: set[str] = {"memory", "deploy"}
-
-# Servers enabled for a message stay enabled for this many follow-up turns,
-# so short replies ("2", "yes", "do it") keep the tools the conversation
-# was already using instead of losing them to keyword classification.
-_STICKY_SERVER_TURNS = 5
-
 
 def _format_ask_user_question(tool_input: dict) -> str:
     """Render an AskUserQuestion tool input as Slack-friendly markdown.
@@ -110,13 +101,6 @@ class SessionEntry:
     authorized: bool = False
     superuser: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    # Tracks which MCP servers are currently toggled *on* for this session.
-    enabled_servers: set[str] = field(default_factory=set)
-    # The full set of MCP server names this session was created with.
-    all_server_names: set[str] = field(default_factory=set)
-    # Turn counter and the last turn each server was requested, for stickiness.
-    turn: int = 0
-    server_last_needed: dict[str, int] = field(default_factory=dict)
     # User of the in-flight turn, visible to tool handlers via current_user_id().
     requester: _Requester = field(default_factory=_Requester)
 
@@ -169,13 +153,13 @@ class ClaudeManager:
     async def remove_session(self, thread_ts: str) -> None:
         await self._remove_session(thread_ts)
 
-    async def send_message(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, needed_servers: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, _retry: bool = True) -> SendMessageResult:
+    async def send_message(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, _retry: bool = True) -> SendMessageResult:
         _token = _current_user_id.set(user_id)
         try:
             return await self._send_message_impl(
                 thread_ts, text, thread_context=thread_context,
                 model=model, mcp_server_names=mcp_server_names,
-                needed_servers=needed_servers, images=images,
+                images=images,
                 disallowed_tools=disallowed_tools, authorized=authorized,
                 superuser=superuser, user_id=user_id, user_name=user_name,
                 _retry=_retry,
@@ -375,6 +359,10 @@ class ClaudeManager:
                 system_prompt=system_prompt,
                 permission_mode="bypassPermissions",
                 mcp_servers=mcp_servers,
+                # Every server the tier allows stays connected; tool search
+                # defers their schemas so requests stay small. Set explicitly
+                # rather than relying on the CLI default.
+                env={"ENABLE_TOOL_SEARCH": "true"},
                 allowed_tools=allowed_tools,
                 disallowed_tools=disallowed_tools or [],
                 # Load filesystem-based Anthropic Skills from .claude/skills/
@@ -393,26 +381,13 @@ class ClaudeManager:
             await client.connect()
         finally:
             _session_requester.reset(_token)
-        # Start with all MCP servers disabled — we selectively enable
-        # only the servers needed for each message via toggle.
-        # Always-on servers (e.g. memory) are never disabled so their
-        # tools remain available throughout the session.
-        server_names_in_session = set(mcp_servers.keys())
-        always_on = server_names_in_session & _ALWAYS_ON_SERVERS
-        for name in server_names_in_session - always_on:
-            try:
-                await client.toggle_mcp_server(name, enabled=False)
-            except Exception:
-                logger.warning("Failed to disable MCP server %s at session start", name)
         return SessionEntry(
             client=client, last_accessed=time.time(), authorized=authorized,
             superuser=superuser,
-            all_server_names=server_names_in_session,
-            enabled_servers=always_on,
             requester=requester,
         )
 
-    async def _send_message_impl(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, needed_servers: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, _retry: bool = True) -> SendMessageResult:
+    async def _send_message_impl(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, _retry: bool = True) -> SendMessageResult:
         """Body of send_message; wrapped by send_message to manage _current_user_id contextvar."""
         while True:
             entry = self._sessions.get(thread_ts)
@@ -452,31 +427,6 @@ class ClaudeManager:
                 logger.info("Session %s user=%s query (%d chars): %s", thread_ts, user_name or user_id or "unknown", len(query_text), query_text[:500])
 
                 entry.last_accessed = time.time()
-
-                # Sync enabled MCP servers to match what this message needs.
-                entry.turn += 1
-                needed = (needed_servers or set()) & entry.all_server_names
-                for name in needed:
-                    entry.server_last_needed[name] = entry.turn
-                want = {
-                    name for name, last in entry.server_last_needed.items()
-                    if entry.turn - last <= _STICKY_SERVER_TURNS
-                }
-                to_disable = entry.enabled_servers - want - _ALWAYS_ON_SERVERS
-                to_enable = want - entry.enabled_servers
-                for name in to_disable:
-                    try:
-                        await entry.client.toggle_mcp_server(name, enabled=False)
-                    except Exception:
-                        logger.warning("Failed to disable MCP server %s", name)
-                for name in to_enable:
-                    try:
-                        await entry.client.toggle_mcp_server(name, enabled=True)
-                    except Exception:
-                        logger.warning("Failed to enable MCP server %s", name)
-                entry.enabled_servers = want
-                if want:
-                    logger.info("Session %s MCP servers enabled: %s", thread_ts, want)
 
                 # Tools run during this turn; a failure after any of them ran
                 # must not re-run the prompt (could repeat side effects).
@@ -573,7 +523,6 @@ class ClaudeManager:
                         return await self.send_message(
                             thread_ts, text, thread_context=thread_context,
                             model=model, mcp_server_names=mcp_server_names,
-                            needed_servers=needed_servers,
                             images=images, disallowed_tools=disallowed_tools,
                             authorized=authorized, superuser=superuser,
                             user_id=user_id, user_name=user_name, _retry=False,
