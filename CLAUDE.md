@@ -55,6 +55,8 @@ Three tiers, determined by `SUPERUSER_IDS` and `AUTHORIZED_USER_IDS` env vars. N
 
 The per-tier server sets (`AUTHORIZED_MCP_SERVERS`, `EVERYONE_MCP_SERVERS`) and `FILESYSTEM_TOOLS` live in `src/authorized_users.py` and are shared by Slack and the scheduler. Superusers get every registered server. Authorized users also get `google_flights` and `memory` (per-user proxy).
 
+Every server a tier allows stays connected for the whole session. Tool search (`ENABLE_TOOL_SEARCH`) defers the tool schemas so requests stay small; there is no per-message keyword routing.
+
 **Security:** Non-superuser tiers have filesystem tools blocked to prevent capability discovery (e.g., reading source code to find that Gmail MCP exists); this also applies to scheduled tasks owned by non-superusers. When a session has fewer MCP servers than what's available globally, a generic system prompt instructs Claude not to mention or suggest unavailable capabilities. Session eviction prevents a lower-tier user from inheriting a higher-tier session in the same thread. Absolute image paths in a reply are only opened and uploaded to Slack for superusers (Playwright screenshots); other tiers see the path as text.
 
 ### Per-Thread Sessions
