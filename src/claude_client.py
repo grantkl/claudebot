@@ -63,10 +63,16 @@ from claude_agent_sdk import (
     ToolUseBlock,
 )
 
+from . import auto_memory  # noqa: F401
 from .config import Config
 from .error_utils import PartialTurnError, classify_error
 
 logger = logging.getLogger(__name__)
+
+# Capture a session's pending user text after this much idle time.
+CAPTURE_IDLE_SECONDS = 600
+# How long stop() waits for outstanding captures.
+CAPTURE_SHUTDOWN_TIMEOUT_SECONDS = 8
 
 
 def _format_ask_user_question(tool_input: dict) -> str:
@@ -153,7 +159,7 @@ class ClaudeManager:
     async def remove_session(self, thread_ts: str) -> None:
         await self._remove_session(thread_ts)
 
-    async def send_message(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, _retry: bool = True) -> SendMessageResult:
+    async def send_message(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, typed_text: str | None = None, auto_recall: bool = False, _retry: bool = True) -> SendMessageResult:
         _token = _current_user_id.set(user_id)
         try:
             return await self._send_message_impl(
@@ -550,6 +556,9 @@ class ClaudeManager:
                 raise
             except Exception:
                 logger.exception("Error in session cleanup loop")
+
+    async def _flush_idle_captures(self) -> None:
+        raise NotImplementedError
 
     async def _remove_session(self, thread_ts: str, max_idle: float | None = None) -> None:
         """Evict a thread's session once its in-flight turn (if any) finishes.
