@@ -28,6 +28,10 @@ logger = logging.getLogger(__name__)
 
 NOTHING_TO_REPORT = "NOTHING_TO_REPORT"
 
+# What computing a next run raises for a bad schedule: croniter errors are
+# ValueErrors, and values of the wrong type raise the other two.
+_SCHEDULE_ERRORS = (ValueError, AttributeError, TypeError)
+
 # Fields a scheduler_update_task call may change. id and created_by are fixed.
 _UPDATABLE_FIELDS = {
     "name", "prompt", "cron", "interval_seconds", "mcp_servers",
@@ -80,6 +84,8 @@ class TaskScheduler:
         self._executing_ids: set[str] = set()
         self._tz = ZoneInfo(config.scheduler_timezone)
         self._rate_limit_resume_task: asyncio.Task[None] | None = None
+        # Bad schedules already logged, by task id
+        self._logged_bad_schedules: dict[str, tuple[Any, Any]] = {}
 
         self._load_tasks()
         self._load_state()
@@ -103,6 +109,18 @@ class TaskScheduler:
             raise ValueError(
                 f"User {created_by} is not allowed to use MCP servers: {', '.join(disallowed)}"
             )
+
+    def _validate_cron(self, cron: Any, interval_seconds: Any) -> None:
+        """Raise ValueError if *cron* can't be scheduled.
+
+        None means no cron, and so does "" when there is an interval instead.
+        """
+        if cron is None or (cron == "" and interval_seconds):
+            return
+        try:
+            croniter(cron, datetime.now(tz=self._tz)).get_next(datetime)
+        except _SCHEDULE_ERRORS as e:
+            raise ValueError(f"Invalid cron expression {cron!r}: {e}") from e
 
     def check_can_manage(self, task_id: str, requester: str | None) -> None:
         """Raise PermissionError unless *requester* may manage *task_id*.
@@ -218,7 +236,16 @@ class TaskScheduler:
                         continue
                     if task_id in self._executing_ids:
                         continue
-                    next_run = self._compute_next_run(task, state)
+                    try:
+                        next_run = self._compute_next_run(task, state)
+                    except _SCHEDULE_ERRORS as e:
+                        # Skip only this task, and log each bad schedule once
+                        schedule = (task.cron, task.interval_seconds)
+                        if self._logged_bad_schedules.get(task_id) != schedule:
+                            self._logged_bad_schedules[task_id] = schedule
+                            logger.error("Skipping task %s: invalid schedule: %s", task_id, e)
+                        continue
+                    self._logged_bad_schedules.pop(task_id, None)
                     if next_run is not None and next_run <= now:
                         self._executing_ids.add(task_id)
                         t = asyncio.create_task(self._execute_with_semaphore(task))
@@ -561,7 +588,7 @@ class TaskScheduler:
             schedule_error = None
             try:
                 next_run = self._compute_next_run(task, state)
-            except (ValueError, AttributeError) as e:  # croniter; the latter if cron isn't a string
+            except _SCHEDULE_ERRORS as e:
                 next_run, schedule_error = None, str(e)
             next_run_str = (
                 datetime.fromtimestamp(next_run, tz=self._tz).isoformat()
@@ -620,6 +647,7 @@ class TaskScheduler:
         if task_data["id"] in self._tasks:
             raise ValueError(f"Task '{task_data['id']}' already exists")
         self.validate_task_mcp_servers(task_data)
+        self._validate_cron(task_data.get("cron"), task_data.get("interval_seconds"))
         task = TaskDefinition(
             id=task_data["id"],
             name=task_data["name"],
@@ -663,6 +691,10 @@ class TaskScheduler:
             self.validate_task_mcp_servers({
                 "created_by": task.created_by, "mcp_servers": updates["mcp_servers"],
             })
+        if "cron" in updates:
+            self._validate_cron(
+                updates["cron"], updates.get("interval_seconds", task.interval_seconds),
+            )
         for key, value in updates.items():
             setattr(task, key, value)
         self._save_tasks()

@@ -439,3 +439,61 @@ class TestOwnership:
         for t in (scheduler_server.scheduler_add_task, scheduler_server.scheduler_update_task):
             assert "created_by" not in t.input_schema["properties"]
             assert "created_by" not in t.input_schema.get("required", [])
+
+
+class TestCronValidation:
+    @pytest.fixture
+    def sched(self, tmp_path):
+        good = {**_task("good", created_by="U_SUPER"), "cron": "0 7 * * *"}
+        broken = {**_task("broken", created_by="U_SUPER"), "cron": "nope"}
+        for t in (good, broken):
+            del t["interval_seconds"]
+        scheduler_server._scheduler = _real_scheduler(tmp_path, [good, broken])
+        with _as_user("U_SUPER"):
+            yield scheduler_server._scheduler
+
+    @staticmethod
+    def _file(sched):
+        with open(sched._tasks_file) as f:
+            return f.read()
+
+    @pytest.mark.parametrize("cron", ["nope", "99 * * * *", "0 0 31 2 *", "", 5])
+    async def test_add_rejects_invalid_cron(self, sched, cron):
+        before = self._file(sched)
+        result = await _add_task({"id": "new", "name": "New", "prompt": "p", "cron": cron})
+        assert _is_error(result)
+        assert f"Invalid cron expression {cron!r}" in _parse_text(result)
+        assert "new" not in sched._tasks
+        assert self._file(sched) == before
+
+    @pytest.mark.parametrize("cron", ["nope", "99 * * * *", "0 0 31 2 *", "", 5])
+    async def test_update_rejects_invalid_cron(self, sched, cron):
+        before = self._file(sched)
+        result = await _update_task({"task_id": "good", "name": "Renamed", "cron": cron})
+        assert _is_error(result)
+        assert f"Invalid cron expression {cron!r}" in _parse_text(result)
+        assert (sched._tasks["good"].name, sched._tasks["good"].cron) == ("good", "0 7 * * *")
+        assert self._file(sched) == before
+
+    async def test_add_accepts_valid_cron(self, sched):
+        result = await _add_task({"id": "new", "name": "New", "prompt": "p", "cron": "0 7 * * *"})
+        assert not _is_error(result), _parse_text(result)
+
+    async def test_update_can_fix_bad_cron(self, sched):
+        result = await _update_task({"task_id": "broken", "cron": "0 7 * * *"})
+        assert not _is_error(result), _parse_text(result)
+        assert sched._tasks["broken"].cron == "0 7 * * *"
+
+    async def test_update_can_switch_from_cron_to_interval(self, sched):
+        """An empty cron clears it, since cron takes precedence over the interval."""
+        result = await _update_task({"task_id": "good", "cron": "", "interval_seconds": 300})
+        assert not _is_error(result), _parse_text(result)
+        assert sched.list_tasks()[0]["schedule"] == "every 300s"
+
+    async def test_task_with_bad_cron_can_still_be_managed(self, sched):
+        assert not _is_error(await _update_task({"task_id": "broken", "name": "Renamed"}))
+        assert sched._tasks["broken"].name == "Renamed"
+        assert not _is_error(await _pause_task({"task_id": "broken"}))
+        assert not _is_error(await _resume_task({"task_id": "broken"}))
+        assert not _is_error(await _remove_task({"task_id": "broken"}))
+        assert "broken" not in sched._tasks
