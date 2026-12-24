@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
 from slack_bolt.async_app import AsyncApp
 
+from . import activity_log
 from .authorized_users import (
     AUTHORIZED_MCP_SERVERS,
     EVERYONE_MCP_SERVERS,
@@ -19,6 +21,7 @@ from .authorized_users import (
 from .mcp.shopping_list_server import _get_store, build_shopping_list_blocks
 from .claude_client import ClaudeManager
 from .config import Config
+from .error_utils import classify_error, plan_limit_notice
 from .message_utils import (
     extract_image_paths,
     extract_large_code_blocks,
@@ -35,6 +38,13 @@ from .rate_limiter import RATE_LIMIT_MESSAGE, RateLimiter
 logger = logging.getLogger(__name__)
 
 
+def _failure(exc: Exception) -> dict[str, str]:
+    """Activity log fields for a turn that raised *exc*."""
+    if plan_limit_notice(exc):
+        return {"outcome": "rate_limited"}
+    return {"outcome": "failed", "error_category": classify_error(exc).category}
+
+
 def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: RateLimiter) -> AsyncApp:
     app = AsyncApp(token=config.slack_bot_token)
     bot_info: dict[str, str | None] = {"id": None}
@@ -43,6 +53,24 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
     _SKIP_SUBTYPES = {"message_changed", "message_deleted", "message_replied", "channel_join", "channel_leave"}
 
     async def _handle_message(event: dict[str, Any], say: Any, client: Any) -> None:
+        """Handle a message and record the turn in the activity log."""
+        activity: dict[str, Any] = {}  # stays empty if the message is ignored
+        started = time.monotonic()
+        try:
+            await _run_turn(event, say, client, activity)
+        except Exception as exc:
+            if activity and "outcome" not in activity:
+                activity.update(_failure(exc))
+            raise
+        finally:
+            if "outcome" in activity:
+                activity_log.record(
+                    "message", duration_s=round(time.monotonic() - started, 2), **activity,
+                )
+
+    async def _run_turn(
+        event: dict[str, Any], say: Any, client: Any, activity: dict[str, Any],
+    ) -> None:
         event_ts = event.get("ts", "?")
         event_id = event.get("client_msg_id") or event_ts
         logger.info(
@@ -71,6 +99,10 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
             if not rate_limiter.check_and_record(event["user"]):
                 await say(text=RATE_LIMIT_MESSAGE, thread_ts=thread_ts)
                 return
+
+        activity["user_id"] = event["user"]
+        if superuser:  # only superusers' text is kept, without attachments
+            activity["text"] = cleaned_text[:500]
 
         model = "opus" if superuser else ("sonnet" if authorized else "haiku")
         if superuser:
@@ -240,7 +272,9 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
                 )
                 for chunk in chunks[1:]:
                     await say(text=chunk, thread_ts=thread_ts)
+            activity["outcome"] = "rate_limited" if plan_limit_notice(response) else "ok"
         except Exception as exc:
+            activity.update(_failure(exc))  # first: the reply below can fail too
             await client.chat_update(
                 channel=placeholder_channel, ts=placeholder_ts,
                 text=format_error_message(exc),

@@ -1,5 +1,7 @@
 """Tests for src.slack_app module."""
 
+import asyncio
+import json
 import sys
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1043,3 +1045,172 @@ class TestImagePathUpload:
         uploads = [c for c in client.files_upload_v2.call_args_list if "file" in c.kwargs]
         assert len(uploads) == 1
         assert uploads[0].kwargs["filename"] == "secret.png"
+
+
+class TestActivityRecording:
+    """One activity entry per handled turn; only superusers' text is stored."""
+
+    async def _handle(self, user="USUPER", text="SECRET_TEXT", send=None, client=None,
+                      allowed=True, say=None, has_session=True, **event):
+        config = _make_config(authorized_user_ids={"UAUTH"}, superuser_ids={"USUPER"})
+        claude_manager = AsyncMock()
+        claude_manager.send_message = send or AsyncMock(return_value=_mock_result("SECRET_REPLY"))
+        claude_manager.has_session = MagicMock(return_value=has_session)
+        claude_manager.registered_mcp_server_names = {"stocks"}
+        client = client or _make_client()
+        with patch("src.slack_app.AsyncApp", _FakeAsyncApp):
+            app = create_app(config, claude_manager, _make_rate_limiter(allowed))
+        await app._handlers["app_mention"](
+            event=_make_event(user=user, text=f"<@B001> {text}", **event),
+            say=say or _make_say(), client=client,
+        )
+        return client
+
+    def _entries(self, path):
+        assert path.exists(), "no activity recorded"
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    @pytest.mark.asyncio
+    async def test_superuser_turn_records_mention_stripped_text(self, activity_log_path):
+        await self._handle(text="turn on the lights")
+        [entry] = self._entries(activity_log_path)
+        assert entry["kind"] == "message"
+        assert entry["user_id"] == "USUPER"
+        assert entry["outcome"] == "ok"
+        assert entry["duration_s"] >= 0
+        assert entry["text"] == "turn on the lights"
+        assert "error_category" not in entry
+        assert "SECRET_REPLY" not in activity_log_path.read_text()
+
+    @pytest.mark.asyncio
+    async def test_superuser_text_is_truncated(self, activity_log_path):
+        await self._handle(text="y" * 2000)
+        [entry] = self._entries(activity_log_path)
+        assert entry["text"] == "y" * 500
+
+    @pytest.mark.asyncio
+    async def test_attachments_are_not_recorded(self, activity_log_path):
+        http_client = AsyncMock()
+        http_client.get = AsyncMock(return_value=MagicMock(text="FILE_CONTENTS"))
+        http_client.__aenter__ = AsyncMock(return_value=http_client)
+        http_client.__aexit__ = AsyncMock(return_value=False)
+        send = AsyncMock(return_value=_mock_result("ok"))
+        with patch("src.slack_app.httpx.AsyncClient", return_value=http_client):
+            await self._handle(text="check these", send=send, files=[
+                {"name": "a.txt", "mimetype": "text/plain", "url_private": "https://x/a.txt"},
+                {"name": "b.zip", "mimetype": "application/zip", "url_private": "https://x/b.zip"},
+            ])
+        assert "FILE_CONTENTS" in send.call_args.args[1]
+        [entry] = self._entries(activity_log_path)
+        assert entry["text"] == "check these"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("user", ["UAUTH", "USTRANGER"])
+    @pytest.mark.parametrize("error,outcome", [(None, "ok"), (RuntimeError("SECRET_TEXT"), "failed")])
+    async def test_non_superuser_text_is_never_recorded(self, activity_log_path, user, error, outcome):
+        send = AsyncMock(return_value=_mock_result("SECRET_REPLY"), side_effect=error)
+        await self._handle(user=user, send=send)
+        [entry] = self._entries(activity_log_path)
+        assert entry["user_id"] == user
+        assert entry["outcome"] == outcome
+        assert "text" not in entry
+        assert "SECRET" not in activity_log_path.read_text()
+
+    @pytest.mark.asyncio
+    async def test_failure_records_category(self, activity_log_path):
+        await self._handle(send=AsyncMock(side_effect=ConnectionError("down")))
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "failed"
+        assert entry["error_category"] == "network_error"
+        assert entry["duration_s"] >= 0
+        assert entry["text"] == "SECRET_TEXT"
+
+    @pytest.mark.asyncio
+    async def test_failure_is_recorded_when_slack_is_down_too(self, activity_log_path):
+        """The error reply can fail as well; the turn must still be recorded."""
+        client = _make_client()
+        client.chat_update = AsyncMock(side_effect=ConnectionError("slack down"))
+        try:
+            await self._handle(client=client)
+        except ConnectionError:
+            pass  # existing behavior: the handler lets this propagate
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "failed"
+        assert entry["error_category"] == "network_error"
+
+    @pytest.mark.asyncio
+    async def test_duration_covers_the_claude_turn(self, activity_log_path):
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(0.2)
+            return _mock_result("done")
+
+        await self._handle(send=slow)
+        [entry] = self._entries(activity_log_path)
+        assert 0.1 <= entry["duration_s"] < 10
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_error", [False, True])
+    async def test_plan_limit_is_rate_limited(self, activity_log_path, as_error):
+        notice = "You've hit your limit · resets 5am (UTC)"
+        send = AsyncMock(
+            return_value=_mock_result(notice), side_effect=RuntimeError(notice) if as_error else None,
+        )
+        await self._handle(send=send)
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "rate_limited"
+        assert "error_category" not in entry
+
+    @pytest.mark.asyncio
+    async def test_reply_quoting_a_limit_is_ok(self, activity_log_path):
+        send = AsyncMock(return_value=_mock_result("Your bank says you've hit your limit"))
+        await self._handle(send=send)
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "ok"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stage", ["history", "attachment", "placeholder"])
+    @pytest.mark.parametrize("user", ["USUPER", "UAUTH"])
+    async def test_failure_before_claude_is_recorded_and_raised(self, activity_log_path, stage, user):
+        down = AsyncMock(side_effect=ConnectionError("slack down"))
+        client, say, event = _make_client(), _make_say(), {}
+        http_client = AsyncMock()
+        http_client.__aenter__ = AsyncMock(return_value=http_client)
+        http_client.__aexit__ = AsyncMock(return_value=False)
+        if stage == "history":
+            client.conversations_replies = down
+            event = {"thread_ts": "1.0", "has_session": False}
+        elif stage == "attachment":
+            http_client.get = down
+            event = {"files": [{"name": "a.txt", "mimetype": "text/plain", "url_private": "https://x/a"}]}
+        else:
+            say = down
+        send = AsyncMock()
+        with (
+            patch("src.slack_app.httpx.AsyncClient", return_value=http_client),
+            pytest.raises(ConnectionError, match="slack down"),
+        ):
+            await self._handle(user=user, send=send, client=client, say=say, **event)
+        send.assert_not_called()
+        client.chat_update.assert_not_called()
+        [entry] = self._entries(activity_log_path)
+        assert entry["user_id"] == user
+        assert entry["outcome"] == "failed"
+        assert entry["error_category"] == "network_error"
+        assert entry.get("text") == ("SECRET_TEXT" if user == "USUPER" else None)
+
+    @pytest.mark.asyncio
+    async def test_unhandled_events_are_not_recorded(self, activity_log_path):
+        await self._handle(bot_id="B999")
+        await self._handle(text="")
+        await self._handle(user="USTRANGER", allowed=False)
+        assert not activity_log_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_logging_failure_does_not_break_turn(self, tmp_path, monkeypatch, caplog):
+        blocker = tmp_path / "file"
+        blocker.write_text("")
+        monkeypatch.setattr("src.activity_log.ACTIVITY_LOG_PATH", blocker / "activity.jsonl")
+        with caplog.at_level("WARNING"):
+            client = await self._handle(send=AsyncMock(return_value=_mock_result("the reply")))
+        assert any(r.name == "src.activity_log" for r in caplog.records)
+        client.chat_update.assert_called_once_with(channel="C001", ts="P001", text="the reply")

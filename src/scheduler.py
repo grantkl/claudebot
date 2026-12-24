@@ -16,8 +16,9 @@ from zoneinfo import ZoneInfo
 import yaml
 from croniter import croniter
 
+from . import activity_log
 from .authorized_users import AUTHORIZED_MCP_SERVERS, EVERYONE_MCP_SERVERS, FILESYSTEM_TOOLS
-from .error_utils import classify_error, plan_limit_notice
+from .error_utils import PartialTurnError, classify_error, plan_limit_notice
 
 if TYPE_CHECKING:
     from .claude_client import ClaudeManager
@@ -263,6 +264,8 @@ class TaskScheduler:
 
         logger.info("Executing scheduled task: %s (%s)", task.name, task_id)
 
+        started = time.monotonic()
+        activity: dict[str, Any] | None = None  # stays None if the run is cancelled
         try:
             # The task runs as its owner: user_id scopes per-user tools (e.g.
             # memory) to the owner; legacy ownerless tasks run with no user.
@@ -282,6 +285,7 @@ class TaskScheduler:
             # not an exception. Detect and route to the pause flow so we don't
             # spam DMs and keep burning the limit.
             if notice := plan_limit_notice(response):
+                activity = {"outcome": "rate_limited"}
                 await self._pause_all_for_rate_limit(self._rate_limit_reset(notice))
                 return
 
@@ -289,9 +293,12 @@ class TaskScheduler:
             state.consecutive_failures = 0
 
             # Send DM if response is actionable
+            outcome = "silent"
             if task.output == "dm" and NOTHING_TO_REPORT not in response:
-                await self._send_dm(response, task.name, user_id=task.created_by)
+                delivered = await self._send_dm(response, task.name, user_id=task.created_by)
+                outcome = "reported" if delivered else "delivery_failed"
             elif task.output == "dm":
+                outcome = "nothing_to_report"
                 logger.info("Task %s DM suppressed (NOTHING_TO_REPORT). Response: %s", task_id, response[:200])
 
             # Auto-disable one-time tasks after successful execution
@@ -300,6 +307,7 @@ class TaskScheduler:
                 self._save_tasks()
                 logger.info("One-time task %s auto-disabled after execution", task_id)
 
+            activity = {"outcome": outcome}
             logger.info("Task %s completed successfully", task_id)
         except Exception as exc:
             classified = classify_error(exc)
@@ -310,9 +318,21 @@ class TaskScheduler:
 
             # Check for API rate limit error
             if notice := plan_limit_notice(exc):
+                activity = {"outcome": "rate_limited"}
                 await self._pause_all_for_rate_limit(self._rate_limit_reset(notice))
                 # Don't count this as a task-specific failure
                 return
+
+            # PartialTurnError's message includes tool inputs; keep only the names.
+            if isinstance(exc, PartialTurnError):
+                error_msg = ", ".join(call.split("(", 1)[0] for call in exc.tool_calls)
+            else:
+                error_msg = str(exc)
+            activity = {
+                "outcome": "failed",
+                "error_category": classified.category,
+                "error": error_msg[:300],
+            }
 
             state.consecutive_failures += 1
             if state.consecutive_failures >= 5:
@@ -329,22 +349,33 @@ class TaskScheduler:
                     user_id=task.created_by,
                 )
         finally:
+            if activity is not None:
+                activity_log.record(
+                    "task", task_id=task_id,
+                    duration_s=round(time.monotonic() - started, 2), **activity,
+                )
             self._executing_ids.discard(task_id)
             await self._claude_manager.remove_session(thread_ts)
             self._save_state()
 
-    async def _send_dm(self, text: str, task_name: str, user_id: str | None = None) -> None:
-        """Send a DM to a specific user, or broadcast to all superusers if user_id is None."""
+    async def _send_dm(self, text: str, task_name: str, user_id: str | None = None) -> bool:
+        """Send a DM to a specific user, or broadcast to all superusers if user_id is None.
+
+        Returns whether at least one recipient got it.
+        """
         from slack_sdk.web.async_client import AsyncWebClient
 
         client = AsyncWebClient(token=self._slack_token)
         message = f"*[{task_name}]*\n{text}"
         recipients = [user_id] if user_id else list(self._config.superuser_ids)
+        delivered = False
         for recipient in recipients:
             try:
                 await client.chat_postMessage(channel=recipient, text=message, unfurl_links=False, unfurl_media=False)
+                delivered = True
             except Exception:
                 logger.exception("Failed to send DM to %s", recipient)
+        return delivered
 
     # --- Rate limit handling ---
 
@@ -526,7 +557,11 @@ class TaskScheduler:
         result = []
         for task_id, task in self._tasks.items():
             state = self._state.get(task_id, TaskState())
-            next_run = self._compute_next_run(task, state)
+            schedule_error = None
+            try:
+                next_run = self._compute_next_run(task, state)
+            except (ValueError, AttributeError) as e:  # croniter; the latter if cron isn't a string
+                next_run, schedule_error = None, str(e)
             next_run_str = (
                 datetime.fromtimestamp(next_run, tz=self._tz).isoformat()
                 if next_run is not None
@@ -540,6 +575,7 @@ class TaskScheduler:
                 "rate_limit_paused": state.rate_limit_paused,
                 "schedule": task.cron or f"every {task.interval_seconds}s",
                 "next_run": next_run_str,
+                "schedule_error": schedule_error,
                 "last_run": state.last_run_time,
                 "consecutive_failures": state.consecutive_failures,
                 "model": task.model,

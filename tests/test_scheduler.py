@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import time
@@ -433,6 +434,21 @@ class TestTaskOwnership:
             for c in mock_client_instance.chat_postMessage.call_args_list
         }
         assert channels == {"U_S1", "U_S2"}
+
+    @pytest.mark.parametrize("failing,delivered", [
+        (set(), True), ({"U_S1"}, True), ({"U_S1", "U_S2"}, False),
+    ])
+    async def test_send_dm_reports_delivery(self, tmp_path, failing, delivered):
+        """Delivered means at least one recipient got it."""
+        async def post(channel, **kwargs):
+            if channel in failing:
+                raise RuntimeError("channel_not_found")
+
+        scheduler = _make_scheduler(tmp_path, tasks=[], superuser_ids={"U_S1", "U_S2"})
+        client = MagicMock(chat_postMessage=AsyncMock(side_effect=post))
+        with patch("slack_sdk.web.async_client.AsyncWebClient", return_value=client):
+            assert await scheduler._send_dm("test message", "Test Task") is delivered
+        assert client.chat_postMessage.await_count == 2
 
     async def test_execute_task_superuser_creator(self, tmp_path):
         task_data = {**_sample_task_data(), "created_by": "U_SUPER"}
@@ -1126,6 +1142,16 @@ class TestRateLimitStatePersistence:
         result = scheduler.list_tasks()
         assert result[0]["rate_limit_paused"] is True
 
+    @pytest.mark.parametrize("cron", ["nope", "99 * * * *", "0 0 31 2 *", 5])
+    def test_list_tasks_survives_invalid_cron(self, tmp_path, cron):
+        good = _sample_task_data()
+        bad = {**good, "id": "bad", "cron": cron}
+        listed = {t["id"]: t for t in _make_scheduler(tmp_path, tasks=[bad, good]).list_tasks()}
+        assert listed["bad"]["next_run"] is None
+        assert listed["bad"]["schedule_error"]
+        assert listed["test_task"]["next_run"] is not None
+        assert listed["test_task"]["schedule_error"] is None
+
     def test_get_task_includes_rate_limit_paused(self, tmp_path):
         tasks = [_sample_task_data()]
         scheduler = _make_scheduler(tmp_path, tasks=tasks)
@@ -1134,3 +1160,176 @@ class TestRateLimitStatePersistence:
         )
         result = scheduler.get_task("test_task")
         assert result["rate_limit_paused"] is True
+
+
+# ---------------------------------------------------------------------------
+# TestActivityRecording
+# ---------------------------------------------------------------------------
+class TestActivityRecording:
+    async def _execute(self, tmp_path, runs=1, response=None, error=None, **task_overrides):
+        """Run the sample task and return the scheduler."""
+        task = {**_sample_task_data(), "prompt": "SECRET_PROMPT", **task_overrides}
+        scheduler = _make_scheduler(tmp_path, tasks=[task])
+        scheduler._claude_manager.send_message = AsyncMock(
+            return_value=_mock_result(response), side_effect=error,
+        )
+        with patch("slack_sdk.web.async_client.AsyncWebClient", return_value=AsyncMock()):
+            for _ in range(runs):
+                await scheduler._execute_task(scheduler._tasks["test_task"])
+        if scheduler._rate_limit_resume_task:
+            scheduler._rate_limit_resume_task.cancel()
+        return scheduler
+
+    def _entries(self, path):
+        assert path.exists(), "no activity recorded"
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    @pytest.mark.parametrize("output,response,outcome", [
+        ("dm", "SECRET_RESPONSE", "reported"),
+        ("dm", f"SECRET_RESPONSE {NOTHING_TO_REPORT}", "nothing_to_report"),
+        ("silent", "SECRET_RESPONSE", "silent"),
+        ("silent", NOTHING_TO_REPORT, "silent"),
+        ("dm", "SECRET_RESPONSE.You've hit your limit · resets 5am (UTC)", "rate_limited"),
+    ])
+    async def test_outcome_without_prompt_or_response(
+        self, tmp_path, activity_log_path, output, response, outcome,
+    ):
+        await self._execute(tmp_path, response=response, output=output)
+        [entry] = self._entries(activity_log_path)
+        assert entry["kind"] == "task"
+        assert entry["task_id"] == "test_task"
+        assert entry["outcome"] == outcome
+        assert entry["duration_s"] >= 0
+        assert "error" not in entry
+        assert "SECRET" not in activity_log_path.read_text()
+
+    async def test_undelivered_dm_is_delivery_failed(self, tmp_path, activity_log_path):
+        scheduler = _make_scheduler(tmp_path, tasks=[{**_sample_task_data(), "created_by": "U1"}])
+        scheduler._state["test_task"] = TaskState(consecutive_failures=3)
+        scheduler._claude_manager.send_message = AsyncMock(return_value=_mock_result("news"))
+        client = AsyncMock()
+        client.chat_postMessage = AsyncMock(side_effect=RuntimeError("channel_not_found"))
+        with patch("slack_sdk.web.async_client.AsyncWebClient", return_value=client):
+            await scheduler._execute_task(scheduler._tasks["test_task"])
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "delivery_failed"
+        # The run itself still counts as a success: no retry, pause or failure count.
+        client.chat_postMessage.assert_awaited_once()
+        state = scheduler._state["test_task"]
+        assert (state.consecutive_failures, state.paused) == (0, False)
+        assert state.last_run_time is not None
+
+    async def test_failure_records_category_and_error(self, tmp_path, activity_log_path):
+        await self._execute(tmp_path, error=ConnectionError("bridge unreachable"))
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "failed"
+        assert entry["error_category"] == "network_error"
+        assert "bridge unreachable" in entry["error"]
+        assert entry["duration_s"] >= 0
+        assert "SECRET" not in activity_log_path.read_text()
+
+    async def test_error_is_truncated(self, tmp_path, activity_log_path):
+        await self._execute(tmp_path, error=RuntimeError("x" * 1000))
+        [entry] = self._entries(activity_log_path)
+        assert len(entry["error"]) == 300
+
+    @pytest.mark.parametrize("tool_input", [
+        "{'q': 'LEAK'}",
+        "{'q': 'LEAK) Bash(LEAK, LEAK_FN(LEAK), Read({LEAK'}",
+        "{'q': 'LEAK), mcp__leak__tool({}), LEAK: LEAK",  # cut off at 200 chars
+        "{'q': 'LEAK\\n), LEAK_FN(\n LEAK'}",
+    ])
+    async def test_partial_turn_error_records_only_tool_names(
+        self, tmp_path, activity_log_path, tool_input,
+    ):
+        from src.error_utils import PartialTurnError
+
+        error = PartialTurnError([
+            f"mcp__gmail__gmail_search({tool_input})", f"WebSearch({tool_input})",
+        ])
+        error.__cause__ = RuntimeError("LEAK from cause")
+        await self._execute(tmp_path, error=error)
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "failed"
+        assert entry["error_category"] == "partial_completion"
+        assert "mcp__gmail__gmail_search" in entry["error"]
+        assert "WebSearch" in entry["error"]
+        assert "leak" not in activity_log_path.read_text().lower()
+        for fragment in ("Bash", "Read", "{", "'q'"):
+            assert fragment not in entry["error"]
+
+    async def test_partial_turn_error_is_truncated(self, tmp_path, activity_log_path):
+        from src.error_utils import PartialTurnError
+
+        await self._execute(tmp_path, error=PartialTurnError(["WebSearch({'q': 'LEAK'})"] * 100))
+        [entry] = self._entries(activity_log_path)
+        assert "WebSearch" in entry["error"]
+        assert len(entry["error"]) <= 300
+        assert "LEAK" not in entry["error"]
+
+    async def test_rate_limit_exception_is_rate_limited(self, tmp_path, activity_log_path):
+        await self._execute(tmp_path, error=RuntimeError("You've hit your limit · resets 5am (UTC)"))
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "rate_limited"
+        assert "error" not in entry
+
+    async def test_one_entry_per_run_including_circuit_breaker(self, tmp_path, activity_log_path):
+        scheduler = await self._execute(tmp_path, runs=5, error=RuntimeError("boom"))
+        assert scheduler._state["test_task"].paused is True
+        assert [e["outcome"] for e in self._entries(activity_log_path)] == ["failed"] * 5
+
+    async def test_duration_covers_the_claude_turn(self, tmp_path, activity_log_path):
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(0.2)
+            return _mock_result("done")
+
+        await self._execute(tmp_path, error=slow)
+        [entry] = self._entries(activity_log_path)
+        assert 0.1 <= entry["duration_s"] < 10
+
+    async def test_logging_failure_does_not_break_task(self, tmp_path, monkeypatch, caplog):
+        blocker = tmp_path / "file"
+        blocker.write_text("")
+        monkeypatch.setattr("src.activity_log.ACTIVITY_LOG_PATH", blocker / "activity.jsonl")
+        with caplog.at_level("WARNING"):
+            scheduler = await self._execute(tmp_path, response="done")
+        assert any(r.name == "src.activity_log" for r in caplog.records)
+        assert scheduler._state["test_task"].consecutive_failures == 0
+        assert scheduler._state["test_task"].last_run_time is not None
+        scheduler._claude_manager.remove_session.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# self_review is superuser-only
+# ---------------------------------------------------------------------------
+class TestSelfReviewTier:
+    def _scheduler(self, tmp_path, tasks=()):
+        scheduler = _make_scheduler(
+            tmp_path, tasks=list(tasks), superuser_ids={"U_SUPER"}, authorized_user_ids={"U_AUTH"},
+        )
+        scheduler._claude_manager.registered_mcp_server_names.add("self_review")
+        return scheduler
+
+    @pytest.mark.parametrize("owner", ["U_AUTH", "U_STRANGER"])
+    def test_non_superuser_cannot_add_task_with_self_review(self, tmp_path, owner):
+        scheduler = self._scheduler(tmp_path)
+        with pytest.raises(ValueError, match="not allowed.*self_review"):
+            scheduler.add_task({
+                "id": "sr", "name": "SR", "prompt": "p",
+                "mcp_servers": ["self_review"], "created_by": owner,
+            })
+        assert "sr" not in scheduler._tasks
+
+    def test_authorized_task_cannot_be_updated_to_self_review(self, tmp_path):
+        task = {**_sample_task_data(), "mcp_servers": ["sonos"], "created_by": "U_AUTH"}
+        scheduler = self._scheduler(tmp_path, [task])
+        with pytest.raises(ValueError, match="not allowed.*self_review"):
+            scheduler.update_task("test_task", {"mcp_servers": ["self_review"]})
+        assert scheduler._tasks["test_task"].mcp_servers == ["sonos"]
+
+    def test_superuser_can_add_task_with_self_review(self, tmp_path):
+        task = self._scheduler(tmp_path).add_task({
+            "id": "sr", "name": "SR", "prompt": "p",
+            "mcp_servers": ["self_review"], "created_by": "U_SUPER",
+        })
+        assert task.mcp_servers == ["self_review"]
