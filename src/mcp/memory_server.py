@@ -6,7 +6,8 @@ shared server directly. Every call is scoped to the requesting user's tag (their
 Slack user ID, the tag convention memories already use):
 
 - memory_store always adds the requester's tag and refuses tags that name
-  another scope (another Slack user ID or the system scope).
+  another scope (another Slack user ID or the system scope). It drops the tag
+  reserved for automatically captured memories.
 - memory_search / memory_list always filter with the requester's tag
   (``tag_match="all"``, so extra tags only narrow the result).
 - memory_delete only deletes a memory (by hash) tagged to the requester.
@@ -24,6 +25,8 @@ import re
 from typing import Any
 
 from claude_agent_sdk import SdkMcpTool, tool
+
+from ..auto_memory import AUTO_TAG
 
 logger = logging.getLogger(__name__)
 
@@ -70,20 +73,22 @@ def _split_tags(raw: Any) -> list[str]:
             raw = stripped.split(",")
     if not isinstance(raw, list):
         raise ValueError("tags must be a list of strings or a comma-separated string")
-    return [str(t).strip() for t in raw if str(t).strip()]
+    # Split list elements too: the service would turn their commas into hyphens.
+    return [p.strip() for t in raw for p in str(t).split(",") if p.strip()]
 
 
 def _scoped_tags(raw: Any, scope: str, *, for_store: bool = False) -> list[str]:
     """Return ``[scope, *extra_tags]`` with duplicates of *scope* removed.
 
     For stores, reject extra tags that name another scope so a user can't
-    plant memories in someone else's (or the system) scope.
+    plant memories in someone else's (or the system) scope, and drop AUTO_TAG:
+    automatic capture may delete the memories that carry it.
     """
     tags = [scope]
     seen = {scope.lower()}
     for tag in _split_tags(raw):
         low = tag.lower()
-        if low in seen:
+        if low in seen or (for_store and low == AUTO_TAG):
             continue
         if for_store and (low == SYSTEM_SCOPE or _USER_ID_TAG_RE.match(low)):
             raise ValueError(
