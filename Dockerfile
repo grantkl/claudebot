@@ -36,7 +36,11 @@ WORKDIR /app
 
 # Install Python dependencies
 COPY pyproject.toml .
-RUN uv pip install --system --no-cache .
+# Cache key only: deploy.sh passes the newest claude-agent-sdk version so this
+# layer reruns when a release ships. pyproject.toml still picks the version.
+ARG CLAUDE_AGENT_SDK_LATEST=""
+RUN echo "claude-agent-sdk latest: ${CLAUDE_AGENT_SDK_LATEST:-unknown}" && \
+    uv pip install --system --no-cache .
 
 # Ensure Python playwright has a matching Chromium build in the shared browser
 # path. This is a no-op if the npx install above already put the same version

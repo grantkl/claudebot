@@ -9,8 +9,10 @@ import shlex
 from pathlib import Path
 
 import pytest
+import yaml
 
-DEPLOY_SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "deploy.sh"
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEPLOY_SCRIPT = REPO_ROOT / "scripts" / "deploy.sh"
 
 
 def _compose_up_args() -> list[str]:
@@ -57,6 +59,27 @@ class TestDeployComposeCommand:
         args = _compose_up_args()
         services = [t for t in args[3:] if not t.startswith("-")]
         assert services == ["claudebot"]
+
+
+class TestSdkRefresh:
+    """A deploy must bust the dependency layer when a new SDK is released."""
+
+    def test_script_exports_version_before_build(self) -> None:
+        text = DEPLOY_SCRIPT.read_text()
+        assert text.index("export CLAUDE_AGENT_SDK_LATEST=") < text.index(
+            "docker compose up -d"
+        )
+
+    def test_compose_passes_build_arg(self) -> None:
+        compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())
+        args = compose["services"]["claudebot"]["build"]["args"]
+        assert args["CLAUDE_AGENT_SDK_LATEST"] == "${CLAUDE_AGENT_SDK_LATEST:-}"
+
+    def test_dockerfile_uses_arg_in_install_step(self) -> None:
+        text = (REPO_ROOT / "Dockerfile").read_text()
+        arg = text.index("ARG CLAUDE_AGENT_SDK_LATEST")
+        install = text.index("uv pip install --system --no-cache .\n")
+        assert arg < text.index("${CLAUDE_AGENT_SDK_LATEST", arg) < install
 
 
 if __name__ == "__main__":

@@ -102,6 +102,20 @@ GIT_OUTPUT=$(git pull --ff-only 2>&1) || {
 }
 echo "$(date) - git pull: $GIT_OUTPUT"
 
+# Docker caches the dependency install, so without this a deploy keeps the old
+# claude-agent-sdk (and its bundled CLI, which maps opus/sonnet/haiku to actual
+# models). If PyPI is unreachable, reuse the last version so the cache still hits.
+SDK_VERSION_FILE="$PROJECT_DIR/data/sdk_latest_version"
+SDK_LATEST="$(curl -fsS --max-time 15 https://pypi.org/pypi/claude-agent-sdk/json \
+    | python3 -c "import json,sys; print(json.load(sys.stdin)['info']['version'])")" || SDK_LATEST=""
+if [ -n "$SDK_LATEST" ]; then
+    echo "$SDK_LATEST" > "$SDK_VERSION_FILE"
+elif [ -f "$SDK_VERSION_FILE" ]; then
+    SDK_LATEST="$(cat "$SDK_VERSION_FILE")"
+fi
+export CLAUDE_AGENT_SDK_LATEST="$SDK_LATEST"
+echo "$(date) - claude-agent-sdk latest: ${SDK_LATEST:-unknown}"
+
 # Rebuild only the bot container — other services (auth-proxy, memory)
 # don't change with bot code and rebuilding them adds several minutes
 # (memory redownloads PyTorch) which was causing deploy trigger timeouts.
