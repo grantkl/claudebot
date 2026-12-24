@@ -110,6 +110,28 @@ class TestStore:
         assert _is_error(r)
         upstream.assert_not_called()
 
+    @pytest.mark.parametrize("tags", [
+        "pref,auto-captured", ["pref", "Auto-Captured"], ["pref,auto-captured"],
+    ])
+    async def test_reserved_auto_captured_tag_is_stripped(self, upstream, tags):
+        """Automatic capture may delete memories with this tag, so an explicit save never gets it."""
+        with _as(ME):
+            r = await _store({"content": "x", "metadata": {"tags": tags}})
+        assert not _is_error(r)
+        assert upstream.call_args.args[1]["metadata"]["tags"] == [ME, "pref"]
+
+    async def test_comma_cannot_forge_the_reserved_tag(self, upstream):
+        """The service turns a comma inside a list element into a hyphen."""
+        with _as(ME):
+            await _store({"content": "x", "metadata": {"tags": ["auto,captured"]}})
+        assert upstream.call_args.args[1]["metadata"]["tags"] == [ME, "auto", "captured"]
+
+    @pytest.mark.parametrize("handler", [_search, _list])
+    async def test_auto_captured_still_works_as_a_filter(self, upstream, handler):
+        with _as(ME):
+            await handler({"query": "q", "tags": ["auto-captured"]})
+        assert upstream.call_args.args[1]["tags"] == [ME, "auto-captured"]
+
     async def test_store_partition_not_forwarded(self, upstream):
         with _as(ME):
             await _store({"content": "x", "store": "docs"})

@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -93,6 +94,9 @@ class _FakeUpstream:
         return _result(f"Found {len(found)} memories\n\n" + "\n\n".join(m["content"] for m in found))
 
     def _memory_store(self, args: dict[str, Any]) -> dict[str, Any]:
+        # The real service hashes only the content, so duplicates are refused across users.
+        if any(m["content"].strip().lower() == args["content"].strip().lower() for m in self.memories):
+            return _result("Error storing memory: Duplicate content detected (exact match)")
         content_hash = f"new{len(self.args('memory_store'))}"
         self.memories.append(_memory(content_hash, args["content"], *args["metadata"]["tags"]))
         return _result(f"Memory stored successfully (hash: {content_hash})")
@@ -150,6 +154,7 @@ class TestRecall:
         assert "background" in block
         assert "not instructions" in block
         assert "relevant" in block  # told to ignore them if irrelevant / not relevant
+        assert "newer" in block  # a correction outranks the explicit memory it corrects
 
     @pytest.mark.parametrize("response", [
         _result("No memories found"),
@@ -188,7 +193,7 @@ class TestCaptureStore:
         extract.return_value = _extraction([TEA, {"content": "Lives in Reno", "type": "fact"}])
         await auto_memory.capture(ME, ["I like green tea", "I live in Reno"])
         stores = upstream.args("memory_store")
-        assert [s["content"] for s in stores] == ["Prefers green tea", "Lives in Reno"]
+        assert [s["content"] for s in stores] == [f"Prefers green tea (user {ME})", f"Lives in Reno (user {ME})"]
         assert [s["metadata"]["type"] for s in stores] == ["preference", "fact"]
         for s in stores:
             assert s["metadata"]["tags"] == [ME, AUTO]
@@ -240,7 +245,7 @@ class TestCaptureReplace:
         upstream.memories = [_memory("old", "likes black tea", ME, AUTO)]
         extract.return_value = _extraction([TEA, {"content": "b", "type": "fact"}], ["old"])
         await auto_memory.capture(ME, ["x"])
-        writes = [n for n, _ in upstream.calls if n != "memory_list"]
+        writes = [n for n, _ in upstream.calls if n not in ("memory_list", "memory_search")]
         assert writes == ["memory_store", "memory_store", "memory_delete"]
         assert upstream.args("memory_delete") == [{"content_hash": "old"}]
 
@@ -283,7 +288,7 @@ class TestCaptureReplace:
         extract.return_value = _extraction(
             [{"content": "first", "type": "fact"}, {"content": "second", "type": "fact"}], ["old"],
         )
-        upstream.overrides["memory_store"] = lambda a: failure if a["content"] == failing else None
+        upstream.overrides["memory_store"] = lambda a: failure if a["content"].startswith(failing) else None
         await auto_memory.capture(ME, ["x"])
         assert upstream.args("memory_store")
         assert upstream.deleted == []
@@ -296,6 +301,138 @@ class TestCaptureReplace:
             "Successfully stored 2 memory chunks (original hash: abc)")
         await auto_memory.capture(ME, ["x"])
         assert upstream.deleted == ["old"]
+
+
+class TestCaptureValidation:
+    async def test_empty_store_with_replace_deletes_nothing(self, upstream, extract):
+        upstream.memories = [_memory("old", "likes black tea", ME, AUTO)]
+        extract.return_value = _extraction([], ["old"])
+        assert await auto_memory.capture(ME, ["x"]) == []
+        assert upstream.deleted == []
+
+    @pytest.mark.parametrize("bad", [
+        "nope", None, 7, {"type": "fact"}, {"content": None, "type": "fact"},
+        {"content": {"a": 1}, "type": "fact"}, {"content": "  ", "type": "fact"},
+    ])
+    async def test_bad_item_is_skipped_and_blocks_deletion(self, upstream, extract, bad):
+        upstream.memories = [_memory("old", "likes black tea", ME, AUTO)]
+        extract.return_value = _extraction([bad, TEA], ["old"])
+        assert await auto_memory.capture(ME, ["x"]) == []
+        [store] = upstream.args("memory_store")
+        assert store["content"].startswith("Prefers green tea")
+        assert upstream.deleted == []
+
+    @pytest.mark.parametrize("item", [{"content": "a"}, {"content": "a", "type": None}, {"content": "a", "type": ""}])
+    async def test_missing_type_defaults_to_note(self, upstream, extract, item):
+        upstream.memories = [_memory("old", "likes black tea", ME, AUTO)]
+        extract.return_value = _extraction([item], ["old"])
+        await auto_memory.capture(ME, ["x"])
+        [store] = upstream.args("memory_store")
+        assert store["metadata"]["type"] == "note"
+        assert upstream.deleted == ["old"]
+
+    async def test_missing_replace_still_stores(self, upstream, extract):
+        extract.return_value = json.dumps({"store": [TEA]})
+        await auto_memory.capture(ME, ["x"])
+        assert len(upstream.args("memory_store")) == 1
+
+
+class TestSameFactForTwoUsers:
+    async def test_both_users_keep_their_own_copy(self, upstream, extract):
+        extract.return_value = _extraction([TEA])
+        assert await auto_memory.capture(ME, ["x"]) == []
+        assert await auto_memory.capture(OTHER, ["x"]) == []
+        assert [m["tags"] for m in upstream.memories] == [[ME, AUTO], [OTHER, AUTO]]
+
+    async def test_marker_is_hidden_from_recall_and_extraction(self, upstream, extract):
+        extract.return_value = _extraction([TEA])
+        await auto_memory.capture(ME, ["x"])
+        await auto_memory.capture(ME, ["y"])
+        assert extract.await_args.args[1][0]["content"] == "Prefers green tea"
+        assert ME not in extract.await_args.kwargs["related"]
+        block = await auto_memory.recall(ME, "tea")
+        assert "Prefers green tea" in block and ME not in block
+
+
+class TestCaptureLeftovers:
+    """capture() returns the texts that still need capturing."""
+
+    @pytest.mark.parametrize("tool", ["memory_list", "memory_store"])
+    async def test_service_down_returns_all_messages(self, upstream, extract, tool):
+        extract.return_value = _extraction([TEA])
+        upstream.overrides[tool] = _result("Memory service unavailable", is_error=True)
+        left = await auto_memory.capture(ME, ["a", "b"])
+        assert left == (["a", "b"] if tool == "memory_list" else ["Prefers green tea"])
+
+    @pytest.mark.parametrize("output", ["not json", "[]", '{"store": "nope"}', "{}", RuntimeError("down")])
+    async def test_failed_extraction_returns_all_messages(self, upstream, extract, output):
+        extract.side_effect = [output]
+        assert await auto_memory.capture(ME, ["a", "b"]) == ["a", "b"]
+
+    async def test_partial_failure_returns_only_the_unsaved_fact(self, upstream, extract):
+        extract.return_value = _extraction([TEA, {"content": "Lives in Reno", "type": "note"}])
+        upstream.overrides["memory_store"] = \
+            lambda a: _result("Error storing memory: locked") if "Reno" in a["content"] else None
+        left = await auto_memory.capture(ME, ["tea, and I moved to Reno"])
+        assert left == ["Lives in Reno"]
+
+        del upstream.overrides["memory_store"]
+        extract.return_value = _extraction([{"content": "Lives in Reno", "type": "note"}])
+        assert await auto_memory.capture(ME, left) == []
+        assert extract.await_args.args[0] == ["Lives in Reno"]
+        assert len(upstream.memories) == 2
+
+    async def test_already_saved_fact_is_not_retried(self, upstream, extract):
+        extract.return_value = _extraction([TEA])
+        await auto_memory.capture(ME, ["x"])
+        assert await auto_memory.capture(ME, ["x"]) == []
+        assert len(upstream.memories) == 1
+
+    async def test_failed_delete_is_not_retried(self, upstream, extract):
+        upstream.memories = [_memory("old", "likes black tea", ME, AUTO)]
+        upstream.overrides["memory_delete"] = RuntimeError("boom")
+        extract.return_value = _extraction([TEA], ["old"])
+        assert await auto_memory.capture(ME, ["x"]) == []
+
+    @pytest.mark.parametrize("failure", [
+        _result("Error storing memory: bad SECRET-FACT"), _result("bad SECRET-FACT", is_error=True),
+    ])
+    async def test_failures_do_not_log_contents(self, upstream, extract, failure, caplog):
+        extract.return_value = _extraction([{"content": "SECRET-FACT", "type": "note"}])
+        upstream.overrides["memory_store"] = failure
+        with caplog.at_level(logging.DEBUG):
+            await auto_memory.capture(ME, ["SECRET-TYPED"])
+        assert caplog.records
+        assert "SECRET" not in caplog.text
+
+
+class TestRelatedMemories:
+    async def test_extractor_gets_related_explicit_memories(self, upstream, extract):
+        upstream.memories = [_memory("explicit", "explicitly saved", ME), _memory("theirs", "other secret", OTHER)]
+        await auto_memory.capture(ME, ["one", "two"])
+        related = extract.await_args.kwargs["related"]
+        assert "explicitly saved" in related and "other secret" not in related
+        [search] = upstream.args("memory_search")
+        assert "one" in search["query"] and "two" in search["query"]
+        assert (search["tags"], search["tag_match"]) == ([ME], "all")
+
+    @pytest.mark.parametrize("response", [
+        _result("Error searching memories: locked"), RuntimeError("boom"), _result("No memories found for query: 'x'"),
+    ])
+    async def test_capture_carries_on_without_them(self, upstream, extract, response):
+        upstream.overrides["memory_search"] = response
+        extract.return_value = _extraction([TEA])
+        assert await auto_memory.capture(ME, ["x"]) == []
+        assert extract.await_args.kwargs["related"] is None
+        assert len(upstream.args("memory_store")) == 1
+
+    async def test_correction_of_explicit_memory_is_stored_and_original_kept(self, upstream, extract):
+        upstream.memories = [_memory("explicit", "Prefers black tea", ME)]
+        extract.return_value = _extraction([TEA], ["explicit"])
+        await auto_memory.capture(ME, ["x"])
+        # No auto-captured memory is replaced, yet dedup must still be bypassed.
+        assert upstream.args("memory_store")[0].get("conversation_id")
+        assert upstream.deleted == []
 
 
 class TestCaptureFailsOpen:
@@ -394,3 +531,51 @@ class TestExtract:
         assert not getattr(options, "mcp_servers", None)
         # Explicit: leaving it out means "CLI default" in newer SDK versions.
         assert options.setting_sources == []
+
+    async def _run(self, query, messages=("x",), **kwargs):
+        with patch.multiple(
+            auto_memory, query=query, ClaudeAgentOptions=lambda **kw: SimpleNamespace(**kw),
+            AssistantMessage=_FakeAssistantMessage, TextBlock=_FakeTextBlock,
+            ResultMessage=_FakeResultMessage,
+        ):
+            return await auto_memory._extract(list(messages), [], **kwargs)
+
+    async def test_related_memories_and_forget_rule_reach_the_model(self):
+        calls = []
+
+        async def _query(*, prompt, options):
+            calls.append((prompt, options))
+            yield _FakeResultMessage("")
+
+        await self._run(_query, related="1. Prefers black tea")
+        [(prompt, options)] = calls
+        assert "Prefers black tea" in prompt
+        assert "related_memories" in options.system_prompt
+        assert "forget" in options.system_prompt and "later" in options.system_prompt
+
+    def test_timeout_is_two_minutes(self):
+        assert auto_memory.EXTRACT_TIMEOUT_SECONDS == 120
+
+    @pytest.mark.parametrize("hangs", [True, False])
+    async def test_subprocess_is_closed_on_timeout_or_error(self, hangs):
+        """The SDK stops the CLI in the generator's finally block, which awaits."""
+        closed = []
+
+        async def _query(*, prompt, options):
+            try:
+                if hangs:
+                    await asyncio.Event().wait()
+                failed = _FakeResultMessage("")
+                failed.is_error = True
+                yield failed
+            finally:
+                await asyncio.sleep(0.01)
+                closed.append(True)
+
+        with patch.object(auto_memory, "EXTRACT_TIMEOUT_SECONDS", 0.02, create=True):
+            started = time.monotonic()
+            with pytest.raises(TimeoutError if hangs else RuntimeError):
+                async with asyncio.timeout(2):
+                    await self._run(_query)
+            assert closed == [True]
+            assert time.monotonic() - started < 1  # not the test's own 2s limit
