@@ -17,7 +17,7 @@ import yaml
 from croniter import croniter
 
 from .authorized_users import AUTHORIZED_MCP_SERVERS, EVERYONE_MCP_SERVERS, FILESYSTEM_TOOLS
-from .error_utils import classify_error
+from .error_utils import classify_error, plan_limit_notice
 
 if TYPE_CHECKING:
     from .claude_client import ClaudeManager
@@ -281,11 +281,8 @@ class TaskScheduler:
             # Claude plan-limit messages come back as a successful response body,
             # not an exception. Detect and route to the pause flow so we don't
             # spam DMs and keep burning the limit.
-            reset_time = self._parse_rate_limit_reset(response)
-            if reset_time is not None or "hit your limit" in response.lower():
-                if reset_time is None:
-                    reset_time = datetime.now(timezone.utc) + timedelta(hours=1)
-                await self._pause_all_for_rate_limit(reset_time)
+            if notice := plan_limit_notice(response):
+                await self._pause_all_for_rate_limit(self._rate_limit_reset(notice))
                 return
 
             state.last_run_time = time.strftime("%Y-%m-%dT%H:%M:%S%z")
@@ -312,13 +309,8 @@ class TaskScheduler:
             )
 
             # Check for API rate limit error
-            error_msg = str(exc)
-            reset_time = self._parse_rate_limit_reset(error_msg)
-            if reset_time is not None or "hit your limit" in error_msg.lower():
-                if reset_time is None:
-                    # Could not parse reset time — fall back to 1-hour pause
-                    reset_time = datetime.now(timezone.utc) + timedelta(hours=1)
-                await self._pause_all_for_rate_limit(reset_time)
+            if notice := plan_limit_notice(exc):
+                await self._pause_all_for_rate_limit(self._rate_limit_reset(notice))
                 # Don't count this as a task-specific failure
                 return
 
@@ -360,31 +352,37 @@ class TaskScheduler:
     def _parse_rate_limit_reset(error_message: str) -> datetime | None:
         """Parse reset time from a rate limit error message.
 
-        Matches patterns like "resets 5am (UTC)", "resets 11pm (UTC)".
-        Returns a timezone-aware UTC datetime for the next occurrence of that time.
+        Matches "resets 5am (UTC)", "resets 5:30pm (UTC)" and, when the reset is
+        over 24 hours away, "resets Dec 26, 5am (UTC)" (plus a year if it isn't
+        the current one). Returns a timezone-aware UTC datetime.
         """
         match = re.search(
-            r"resets\s+(\d{1,2})(am|pm)\s*\(UTC\)", error_message, re.IGNORECASE
+            r"resets\s+(?:([a-z]{3} \d{1,2})(?:, (\d{4}))?, )?(\d{1,2})(?::(\d{2}))?(am|pm)\s*\(UTC\)",
+            error_message, re.IGNORECASE,
         )
         if not match:
             return None
 
-        hour = int(match.group(1))
-        ampm = match.group(2).lower()
-
-        if ampm == "pm" and hour != 12:
-            hour += 12
-        elif ampm == "am" and hour == 12:
-            hour = 0
-
+        date, year, hour, minute, ampm = match.groups()
         now_utc = datetime.now(timezone.utc)
-        reset = now_utc.replace(hour=hour, minute=0, second=0, microsecond=0)
+        day = f"{date} {year or now_utc.year}" if date else f"{now_utc:%b %d %Y}"
+        try:
+            reset = datetime.strptime(
+                f"{day} {hour}:{minute or '00'}{ampm}", "%b %d %Y %I:%M%p"
+            ).replace(tzinfo=timezone.utc)
+        except ValueError:
+            return None
 
-        # If the reset time is in the past, it means tomorrow
-        if reset <= now_utc:
+        # A bare time that is already past means tomorrow
+        if not date and reset <= now_utc:
             reset += timedelta(days=1)
 
         return reset
+
+    @classmethod
+    def _rate_limit_reset(cls, notice: str) -> datetime:
+        """Reset time from a plan-limit notice, or one hour from now if unparseable."""
+        return cls._parse_rate_limit_reset(notice) or datetime.now(timezone.utc) + timedelta(hours=1)
 
     async def _pause_all_for_rate_limit(self, reset_utc: datetime) -> None:
         """Pause all active tasks due to rate limiting and schedule auto-resume."""
