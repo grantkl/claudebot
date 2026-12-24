@@ -63,7 +63,7 @@ from claude_agent_sdk import (
     ToolUseBlock,
 )
 
-from . import auto_memory  # noqa: F401
+from . import auto_memory
 from .config import Config
 from .error_utils import PartialTurnError, classify_error
 
@@ -109,6 +109,10 @@ class SessionEntry:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # User of the in-flight turn, visible to tool handlers via current_user_id().
     requester: _Requester = field(default_factory=_Requester)
+    # Users whose memories were already recalled in this session.
+    recalled_users: set[str] = field(default_factory=set)
+    # Text typed by each user that has not been handed to capture yet.
+    pending_captures: dict[str, list[str]] = field(default_factory=dict)
 
 
 class ClaudeManager:
@@ -116,6 +120,7 @@ class ClaudeManager:
         self._config = config
         self._sessions: dict[str, SessionEntry] = {}
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._capture_tasks: set[asyncio.Task[None]] = set()
 
         self._mcp_servers: dict[str, Any] = {}
         if self._config.enable_mcp:
@@ -138,8 +143,14 @@ class ClaudeManager:
                 await self._cleanup_task
             except asyncio.CancelledError:
                 pass
+        # Start every capture first so one session's in-flight turn, which
+        # _remove_session waits for, doesn't hold up the others.
+        for entry in self._sessions.values():
+            self._start_captures(entry)
         for thread_ts in list(self._sessions):
             await self._remove_session(thread_ts)
+        if self._capture_tasks:
+            await asyncio.wait(self._capture_tasks, timeout=CAPTURE_SHUTDOWN_TIMEOUT_SECONDS)
 
     def has_session(self, thread_ts: str) -> bool:
         return thread_ts in self._sessions
@@ -168,6 +179,7 @@ class ClaudeManager:
                 images=images,
                 disallowed_tools=disallowed_tools, authorized=authorized,
                 superuser=superuser, user_id=user_id, user_name=user_name,
+                typed_text=typed_text, auto_recall=auto_recall,
                 _retry=_retry,
             )
         finally:
@@ -393,8 +405,12 @@ class ClaudeManager:
             requester=requester,
         )
 
-    async def _send_message_impl(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, _retry: bool = True) -> SendMessageResult:
+    async def _send_message_impl(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, typed_text: str | None = None, auto_recall: bool = False, _retry: bool = True) -> SendMessageResult:
         """Body of send_message; wrapped by send_message to manage _current_user_id contextvar."""
+        # Set only when this turn may use the user's memories.
+        memory_user = (
+            user_id if "memory" in self._mcp_servers and "memory" in (mcp_server_names or ()) else None
+        )
         while True:
             entry = self._sessions.get(thread_ts)
             is_new_session = entry is None
@@ -433,6 +449,13 @@ class ClaudeManager:
                 logger.info("Session %s user=%s query (%d chars): %s", thread_ts, user_name or user_id or "unknown", len(query_text), query_text[:500])
 
                 entry.last_accessed = time.time()
+
+                # Added after the log line above: memory contents must not be logged.
+                if auto_recall and memory_user and memory_user not in entry.recalled_users:
+                    entry.recalled_users.add(memory_user)
+                    memories = await auto_memory.recall(memory_user, typed_text or text)
+                    if memories:
+                        query_text = memories + "\n\n" + query_text
 
                 # Tools run during this turn; a failure after any of them ran
                 # must not re-run the prompt (could repeat side effects).
@@ -509,6 +532,8 @@ class ClaudeManager:
                         new_paths = [p for p in unique if p not in text]
                         if new_paths:
                             text += "\n" + "\n".join(new_paths)
+                    if typed_text and memory_user:
+                        entry.pending_captures.setdefault(memory_user, []).append(typed_text)
                     return SendMessageResult(text=text, used_shopping_list_view=used_shopping_list_view)
                 except Exception as exc:
                     classified = classify_error(exc)
@@ -531,7 +556,8 @@ class ClaudeManager:
                             model=model, mcp_server_names=mcp_server_names,
                             images=images, disallowed_tools=disallowed_tools,
                             authorized=authorized, superuser=superuser,
-                            user_id=user_id, user_name=user_name, _retry=False,
+                            user_id=user_id, user_name=user_name,
+                            typed_text=typed_text, auto_recall=auto_recall, _retry=False,
                         )
                     logger.exception(
                         "Error in Claude session for thread %s (retry exhausted) [%s]: %s",
@@ -543,6 +569,7 @@ class ClaudeManager:
         while True:
             try:
                 await asyncio.sleep(60)
+                await self._flush_idle_captures()
                 now = time.time()
                 expired = [
                     ts
@@ -558,7 +585,22 @@ class ClaudeManager:
                 logger.exception("Error in session cleanup loop")
 
     async def _flush_idle_captures(self) -> None:
-        raise NotImplementedError
+        """Capture pending text of sessions idle for CAPTURE_IDLE_SECONDS."""
+        now = time.time()
+        for entry in self._sessions.values():
+            if now - entry.last_accessed > CAPTURE_IDLE_SECONDS:
+                self._start_captures(entry)
+
+    def _start_captures(self, entry: SessionEntry) -> None:
+        """Hand the entry's pending text to background capture tasks.
+
+        Has no await, so the text is taken exactly once without the lock.
+        """
+        pending, entry.pending_captures = entry.pending_captures, {}
+        for user_id, messages in pending.items():
+            task = asyncio.create_task(auto_memory.capture(user_id, messages))
+            self._capture_tasks.add(task)
+            task.add_done_callback(self._capture_tasks.discard)
 
     async def _remove_session(self, thread_ts: str, max_idle: float | None = None) -> None:
         """Evict a thread's session once its in-flight turn (if any) finishes.
@@ -575,12 +617,13 @@ class ClaudeManager:
             await self._discard_locked(thread_ts, entry)
 
     async def _discard_locked(self, thread_ts: str, entry: SessionEntry) -> None:
-        """Unregister (if still current) and disconnect *entry*.
+        """Unregister (if still current), capture and disconnect *entry*.
 
         The caller must hold ``entry.lock`` or own an unregistered entry.
         """
         if self._sessions.get(thread_ts) is entry:
             del self._sessions[thread_ts]
+        self._start_captures(entry)
         try:
             await entry.client.disconnect()
         except Exception:

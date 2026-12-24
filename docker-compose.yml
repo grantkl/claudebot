@@ -28,6 +28,8 @@ services:
     build: .
     env_file: .env
     restart: unless-stopped
+    # Shutdown waits for in-progress memory captures; the 10s default can cut it short.
+    stop_grace_period: 30s
     depends_on:
       - auth-proxy
       - memory
