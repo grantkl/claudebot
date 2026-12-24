@@ -6,6 +6,7 @@ import signal
 
 from slack_bolt.adapter.socket_mode.async_handler import AsyncSocketModeHandler
 
+from . import activity_log
 from .claude_client import ClaudeManager
 from .config import load_config
 from .rate_limiter import RateLimiter
@@ -32,6 +33,7 @@ async def main() -> None:
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
     logger = logging.getLogger("claudebot")
+    activity_log.prune()
 
     manager = ClaudeManager(config)
     await manager.start()

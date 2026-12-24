@@ -228,3 +228,26 @@ class TestBuildMcpServersWebull:
         os.environ.pop("OPTIONS_TRADING_ENABLED", None)
         servers = build_mcp_servers()
         assert "webull" not in servers
+
+
+class TestBuildMcpServersSelfReview:
+    @patch.dict("os.environ", {"SCHEDULER_ENABLED": "true"}, clear=False)
+    def test_registered_when_scheduler_enabled(self):
+        sdk = sys.modules["claude_agent_sdk"]
+        with patch.object(sdk, "create_sdk_mcp_server") as create:
+            servers = build_mcp_servers()
+        from src.mcp.self_review_server import SELF_REVIEW_TOOLS
+
+        assert "self_review" in servers
+        [call] = [c for c in create.call_args_list if c.kwargs["name"] == "self_review"]
+        assert call.kwargs["tools"] is SELF_REVIEW_TOOLS
+
+    @patch.dict("os.environ", {"SCHEDULER_ENABLED": "false"}, clear=False)
+    def test_not_registered_when_scheduler_disabled(self):
+        assert "self_review" not in build_mcp_servers()
+
+    def test_not_available_below_superuser(self):
+        from src.authorized_users import AUTHORIZED_MCP_SERVERS, EVERYONE_MCP_SERVERS
+
+        assert "self_review" not in AUTHORIZED_MCP_SERVERS
+        assert "self_review" not in EVERYONE_MCP_SERVERS
