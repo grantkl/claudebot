@@ -1357,3 +1357,81 @@ class TestSelfReviewTier:
             "mcp_servers": ["self_review"], "created_by": "U_SUPER",
         })
         assert task.mcp_servers == ["self_review"]
+
+
+# ---------------------------------------------------------------------------
+# TestInvalidSchedules
+# ---------------------------------------------------------------------------
+class TestInvalidSchedules:
+    BAD_CRONS = ["nope", "99 * * * *", "0 0 31 2 *", " ", 5, ["0 7 * * *"], b"0 7 * * *"]
+
+    def _tasks(self, cron):
+        """Two due interval tasks around one with *cron*."""
+        good = _sample_task_data()
+        bad = {**good, "id": "bad", "name": "Bad", "interval_seconds": None, "cron": cron}
+        return [{**good, "id": "before"}, bad, {**good, "id": "after"}]
+
+    async def _run_loop(self, scheduler, before_pass):
+        """Run one loop pass per item of *before_pass* (called before the pass);
+        return the ids started."""
+        started = []
+
+        async def execute(task):
+            started.append(task.id)
+            scheduler._executing_ids.discard(task.id)
+
+        real_sleep = asyncio.sleep
+        steps = iter(before_pass)
+
+        async def fake_sleep(seconds):
+            await real_sleep(0)  # let started tasks finish
+            step = next(steps, None)
+            if step is None:
+                raise asyncio.CancelledError
+            step()
+
+        with (
+            patch.object(scheduler, "_execute_with_semaphore", execute),
+            patch("src.scheduler.asyncio.sleep", fake_sleep),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await scheduler._scheduler_loop()
+        return started
+
+    @staticmethod
+    def _errors(caplog):
+        return [r for r in caplog.records if r.name == "src.scheduler" and r.levelname == "ERROR"]
+
+    @pytest.mark.parametrize("cron", BAD_CRONS)
+    async def test_bad_cron_skips_only_that_task_and_logs_once(self, tmp_path, caplog, cron):
+        scheduler = _make_scheduler(tmp_path, tasks=self._tasks(cron))
+        started = await self._run_loop(scheduler, [lambda: None] * 3)
+        assert started == ["before", "after"] * 3
+        [error] = self._errors(caplog)
+        assert "bad" in error.getMessage()
+
+    async def test_bad_interval_skips_only_that_task(self, tmp_path):
+        tasks = self._tasks(None)
+        tasks[1]["interval_seconds"] = "300"  # hand-edited as a string
+        scheduler = _make_scheduler(tmp_path, tasks=tasks)
+        scheduler._state["bad"] = TaskState(last_run_time="2026-01-01T00:00:00+0000")
+        assert await self._run_loop(scheduler, [lambda: None]) == ["before", "after"]
+
+    async def test_logs_again_when_schedule_changes(self, tmp_path, caplog):
+        scheduler = _make_scheduler(tmp_path, tasks=self._tasks("nope"))
+
+        def set_cron(cron):
+            return lambda: setattr(scheduler._tasks["bad"], "cron", cron)
+
+        await self._run_loop(scheduler, [
+            set_cron("nope"), set_cron("nope"), set_cron("worse"), set_cron("worse"),
+            set_cron("0 0 1 1 *"), set_cron("worse"),
+        ])
+        assert len(self._errors(caplog)) == 3
+
+    @pytest.mark.parametrize("cron", BAD_CRONS)
+    def test_file_with_bad_cron_loads(self, tmp_path, cron):
+        scheduler = _make_scheduler(tmp_path, tasks=self._tasks(cron))
+        assert list(scheduler._tasks) == ["before", "bad", "after"]
+        assert scheduler.reload_tasks() == 3
+        assert scheduler.list_tasks()[1]["schedule_error"]
