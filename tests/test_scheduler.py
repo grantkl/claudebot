@@ -642,6 +642,28 @@ class TestParseRateLimitReset:
         assert result is not None
         assert result.hour == 12
 
+    def test_parses_minutes(self):
+        result = TaskScheduler._parse_rate_limit_reset(
+            "You've hit your session limit \u00b7 resets 5:30pm (UTC)"
+        )
+        assert result is not None
+        assert (result.hour, result.minute) == (17, 30)
+
+    def test_parses_date(self):
+        """The CLI adds a date when the reset is more than 24 hours away."""
+        target = (datetime.now(timezone.utc) + timedelta(days=3)).replace(
+            hour=5, minute=0, second=0, microsecond=0,
+        )
+        for day in (f"{target:%b} {target.day}, {target.year}", f"{target:%b} {target.day}"):
+            result = TaskScheduler._parse_rate_limit_reset(
+                f"You've hit your weekly limit \u00b7 resets {day}, 5am (UTC)"
+            )
+            assert result is not None
+            assert (result.month, result.day, result.hour) == (target.month, target.day, 5)
+        assert TaskScheduler._parse_rate_limit_reset(
+            "You've hit your weekly limit \u00b7 resets Jan 2, 2031, 5am (UTC)"
+        ) == datetime(2031, 1, 2, 5, tzinfo=timezone.utc)
+
     def test_returns_none_for_unrelated_error(self):
         result = TaskScheduler._parse_rate_limit_reset("Connection timeout")
         assert result is None
@@ -996,6 +1018,66 @@ class TestRateLimitInExecuteTask:
 
         scheduler._rate_limit_resume_task.cancel()
 
+    async def _execute(self, tmp_path, response=None, error=None):
+        """Run the sample task; return the scheduler and the DM texts sent."""
+        scheduler = _make_scheduler(tmp_path, tasks=[_sample_task_data()])
+        scheduler._claude_manager.send_message = AsyncMock(
+            return_value=_mock_result(response), side_effect=error,
+        )
+        client = AsyncMock()
+        with (
+            patch("slack_sdk.web.async_client.AsyncWebClient", return_value=client),
+            patch.object(
+                scheduler, "_pause_all_for_rate_limit", wraps=scheduler._pause_all_for_rate_limit,
+            ) as pause,
+        ):
+            await scheduler._execute_task(scheduler._tasks["test_task"])
+        if scheduler._rate_limit_resume_task:
+            scheduler._rate_limit_resume_task.cancel()
+        scheduler.pause_mock = pause
+        return scheduler, [c.kwargs["text"] for c in client.chat_postMessage.call_args_list]
+
+    @pytest.mark.parametrize("response", [
+        "1 new email: Your bank says you've hit your limit",
+        "The flash sale resets 5am (UTC)",
+    ])
+    async def test_task_output_quoting_a_limit_is_delivered(self, tmp_path, response):
+        scheduler, dms = await self._execute(tmp_path, response=response)
+        assert scheduler._state["test_task"].paused is False
+        assert len(dms) == 1
+        assert response in dms[0]
+
+    async def test_partial_turn_tool_input_does_not_pause(self, tmp_path):
+        from src.error_utils import PartialTurnError
+
+        scheduler, _ = await self._execute(tmp_path, error=PartialTurnError([
+            "WebSearch({'q': \"You've hit your limit \u00b7 resets 5am (UTC)\"})",
+        ]))
+        state = scheduler._state["test_task"]
+        assert state.rate_limit_paused is False
+        assert state.consecutive_failures == 1
+
+    async def test_partial_turn_caused_by_limit_pauses(self, tmp_path):
+        from src.error_utils import PartialTurnError
+
+        error = PartialTurnError(["WebSearch({})"])
+        error.__cause__ = RuntimeError("You've hit your limit \u00b7 resets 5am (UTC)")
+        scheduler, _ = await self._execute(tmp_path, error=error)
+        assert scheduler._state["test_task"].rate_limit_paused is True
+        assert scheduler._state["test_task"].consecutive_failures == 0
+        assert scheduler.pause_mock.await_args.args[0].hour == 5
+
+    @pytest.mark.parametrize("as_error", [False, True])
+    async def test_unparseable_reset_time_pauses_for_an_hour(self, tmp_path, as_error):
+        notice = "You've hit your session limit \u00b7 resets 5am (America/Los_Angeles)"
+        before = datetime.now(timezone.utc)
+        scheduler, _ = await self._execute(
+            tmp_path, **({"error": RuntimeError(notice)} if as_error else {"response": notice}),
+        )
+        assert scheduler._state["test_task"].rate_limit_paused is True
+        delay = scheduler.pause_mock.await_args.args[0] - before
+        assert timedelta(minutes=59) < delay < timedelta(minutes=61)
+
     async def test_non_rate_limit_error_increments_failures(self, tmp_path):
         tasks = [_sample_task_data()]
         scheduler = _make_scheduler(tmp_path, tasks=tasks)
@@ -1082,7 +1164,7 @@ class TestActivityRecording:
         ("dm", f"SECRET_RESPONSE {NOTHING_TO_REPORT}", "nothing_to_report"),
         ("silent", "SECRET_RESPONSE", "silent"),
         ("silent", NOTHING_TO_REPORT, "silent"),
-        ("dm", "SECRET_RESPONSE You've hit your limit · resets 5am (UTC)", "rate_limited"),
+        ("dm", "SECRET_RESPONSE.You've hit your limit · resets 5am (UTC)", "rate_limited"),
     ])
     async def test_outcome_without_prompt_or_response(
         self, tmp_path, activity_log_path, output, response, outcome,

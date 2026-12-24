@@ -2,7 +2,28 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+
+# Plan-limit notices as built by the Claude CLI bundled with claude-agent-sdk,
+# e.g. "You've hit your weekly limit · resets Dec 26, 5am (UTC) · progress saved".
+_RESETS = r"(?:your [\w ]+ limit )?resets [^\n·]{1,40}"
+_LIMIT_NOTICE = (
+    r"(?:You've hit your (?:(?:usage|session|weekly|Opus|Sonnet|Fable"
+    r"|org's monthly usage|(?:org's )?monthly spend) )?limit"
+    r"|You're out of (?:extra usage|usage credits))"
+)
+_LIMIT_DETAIL = (
+    rf"(?: · (?:{_RESETS}|progress saved"
+    r"|(?:contact your admin|ask your admin|raise it at|run /|visit )[^\n·]*))"
+)
+_WHOLE_NOTICE_RE = re.compile(rf"{_LIMIT_NOTICE}{_LIMIT_DETAIL}*")
+# ClaudeManager joins a turn's text blocks without a separator, so a limit hit
+# mid-turn arrives glued to earlier text. Quoted notices follow a space or quote.
+_GLUED_NOTICE_RE = re.compile(
+    rf"(?<=[^\s\"'`“‘*_(\[>]){_LIMIT_NOTICE} · {_RESETS}{_LIMIT_DETAIL}*\Z"
+)
+_SDK_ERROR_PREFIX = "Claude Code returned an error result: "
 
 
 @dataclass(frozen=True)
@@ -25,6 +46,19 @@ class PartialTurnError(Exception):
     def __init__(self, tool_calls: list[str]) -> None:
         self.tool_calls = tool_calls
         super().__init__(f"Turn failed after {len(tool_calls)} tool call(s): {', '.join(tool_calls)}")
+
+
+def plan_limit_notice(source: str | BaseException) -> str | None:
+    """Return Claude's own plan-limit notice from a response or exception, if any.
+
+    The phrase inside longer text (e.g. a quoted email) doesn't count. For a
+    PartialTurnError only the cause is checked: its message has tool inputs.
+    """
+    if isinstance(source, PartialTurnError):
+        source = source.__cause__ or ""
+    text = str(source).strip().removeprefix(_SDK_ERROR_PREFIX)
+    match = _WHOLE_NOTICE_RE.fullmatch(text) or _GLUED_NOTICE_RE.search(text)
+    return match.group() if match else None
 
 
 def classify_error(error: Exception) -> ClassifiedError:
