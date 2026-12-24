@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import time
@@ -1052,3 +1053,125 @@ class TestRateLimitStatePersistence:
         )
         result = scheduler.get_task("test_task")
         assert result["rate_limit_paused"] is True
+
+
+# ---------------------------------------------------------------------------
+# TestActivityRecording
+# ---------------------------------------------------------------------------
+class TestActivityRecording:
+    async def _execute(self, tmp_path, runs=1, response=None, error=None, **task_overrides):
+        """Run the sample task and return the scheduler."""
+        task = {**_sample_task_data(), "prompt": "SECRET_PROMPT", **task_overrides}
+        scheduler = _make_scheduler(tmp_path, tasks=[task])
+        scheduler._claude_manager.send_message = AsyncMock(
+            return_value=_mock_result(response), side_effect=error,
+        )
+        with patch("slack_sdk.web.async_client.AsyncWebClient", return_value=AsyncMock()):
+            for _ in range(runs):
+                await scheduler._execute_task(scheduler._tasks["test_task"])
+        if scheduler._rate_limit_resume_task:
+            scheduler._rate_limit_resume_task.cancel()
+        return scheduler
+
+    def _entries(self, path):
+        assert path.exists(), "no activity recorded"
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    @pytest.mark.parametrize("output,response,outcome", [
+        ("dm", "SECRET_RESPONSE", "reported"),
+        ("dm", f"SECRET_RESPONSE {NOTHING_TO_REPORT}", "nothing_to_report"),
+        ("silent", "SECRET_RESPONSE", "silent"),
+        ("silent", NOTHING_TO_REPORT, "silent"),
+        ("dm", "SECRET_RESPONSE You've hit your limit · resets 5am (UTC)", "rate_limited"),
+    ])
+    async def test_outcome_without_prompt_or_response(
+        self, tmp_path, activity_log_path, output, response, outcome,
+    ):
+        await self._execute(tmp_path, response=response, output=output)
+        [entry] = self._entries(activity_log_path)
+        assert entry["kind"] == "task"
+        assert entry["task_id"] == "test_task"
+        assert entry["outcome"] == outcome
+        assert entry["duration_s"] >= 0
+        assert "error" not in entry
+        assert "SECRET" not in activity_log_path.read_text()
+
+    async def test_failure_records_category_and_error(self, tmp_path, activity_log_path):
+        await self._execute(tmp_path, error=ConnectionError("bridge unreachable"))
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "failed"
+        assert entry["error_category"] == "network_error"
+        assert "bridge unreachable" in entry["error"]
+        assert entry["duration_s"] >= 0
+        assert "SECRET" not in activity_log_path.read_text()
+
+    async def test_error_is_truncated(self, tmp_path, activity_log_path):
+        await self._execute(tmp_path, error=RuntimeError("x" * 1000))
+        [entry] = self._entries(activity_log_path)
+        assert len(entry["error"]) == 300
+
+    async def test_rate_limit_exception_is_rate_limited(self, tmp_path, activity_log_path):
+        await self._execute(tmp_path, error=RuntimeError("You've hit your limit · resets 5am (UTC)"))
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "rate_limited"
+
+    async def test_one_entry_per_run_including_circuit_breaker(self, tmp_path, activity_log_path):
+        scheduler = await self._execute(tmp_path, runs=5, error=RuntimeError("boom"))
+        assert scheduler._state["test_task"].paused is True
+        assert [e["outcome"] for e in self._entries(activity_log_path)] == ["failed"] * 5
+
+    async def test_duration_covers_the_claude_turn(self, tmp_path, activity_log_path):
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(0.2)
+            return _mock_result("done")
+
+        await self._execute(tmp_path, error=slow)
+        [entry] = self._entries(activity_log_path)
+        assert 0.1 <= entry["duration_s"] < 10
+
+    async def test_logging_failure_does_not_break_task(self, tmp_path, monkeypatch, caplog):
+        blocker = tmp_path / "file"
+        blocker.write_text("")
+        monkeypatch.setattr("src.activity_log.ACTIVITY_LOG_PATH", blocker / "activity.jsonl")
+        with caplog.at_level("WARNING"):
+            scheduler = await self._execute(tmp_path, response="done")
+        assert any(r.name == "src.activity_log" for r in caplog.records)
+        assert scheduler._state["test_task"].consecutive_failures == 0
+        assert scheduler._state["test_task"].last_run_time is not None
+        scheduler._claude_manager.remove_session.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# self_review is superuser-only
+# ---------------------------------------------------------------------------
+class TestSelfReviewTier:
+    def _scheduler(self, tmp_path, tasks=()):
+        scheduler = _make_scheduler(
+            tmp_path, tasks=list(tasks), superuser_ids={"U_SUPER"}, authorized_user_ids={"U_AUTH"},
+        )
+        scheduler._claude_manager.registered_mcp_server_names.add("self_review")
+        return scheduler
+
+    @pytest.mark.parametrize("owner", ["U_AUTH", "U_STRANGER"])
+    def test_non_superuser_cannot_add_task_with_self_review(self, tmp_path, owner):
+        scheduler = self._scheduler(tmp_path)
+        with pytest.raises(ValueError, match="not allowed.*self_review"):
+            scheduler.add_task({
+                "id": "sr", "name": "SR", "prompt": "p",
+                "mcp_servers": ["self_review"], "created_by": owner,
+            })
+        assert "sr" not in scheduler._tasks
+
+    def test_authorized_task_cannot_be_updated_to_self_review(self, tmp_path):
+        task = {**_sample_task_data(), "mcp_servers": ["sonos"], "created_by": "U_AUTH"}
+        scheduler = self._scheduler(tmp_path, [task])
+        with pytest.raises(ValueError, match="not allowed.*self_review"):
+            scheduler.update_task("test_task", {"mcp_servers": ["self_review"]})
+        assert scheduler._tasks["test_task"].mcp_servers == ["sonos"]
+
+    def test_superuser_can_add_task_with_self_review(self, tmp_path):
+        task = self._scheduler(tmp_path).add_task({
+            "id": "sr", "name": "SR", "prompt": "p",
+            "mcp_servers": ["self_review"], "created_by": "U_SUPER",
+        })
+        assert task.mcp_servers == ["self_review"]
