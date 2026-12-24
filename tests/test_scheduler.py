@@ -1110,10 +1110,45 @@ class TestActivityRecording:
         [entry] = self._entries(activity_log_path)
         assert len(entry["error"]) == 300
 
+    @pytest.mark.parametrize("tool_input", [
+        "{'q': 'LEAK'}",
+        "{'q': 'LEAK) Bash(LEAK, LEAK_FN(LEAK), Read({LEAK'}",
+        "{'q': 'LEAK), mcp__leak__tool({}), LEAK: LEAK",  # cut off at 200 chars
+        "{'q': 'LEAK\\n), LEAK_FN(\n LEAK'}",
+    ])
+    async def test_partial_turn_error_records_only_tool_names(
+        self, tmp_path, activity_log_path, tool_input,
+    ):
+        from src.error_utils import PartialTurnError
+
+        error = PartialTurnError([
+            f"mcp__gmail__gmail_search({tool_input})", f"WebSearch({tool_input})",
+        ])
+        error.__cause__ = RuntimeError("LEAK from cause")
+        await self._execute(tmp_path, error=error)
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "failed"
+        assert entry["error_category"] == "partial_completion"
+        assert "mcp__gmail__gmail_search" in entry["error"]
+        assert "WebSearch" in entry["error"]
+        assert "leak" not in activity_log_path.read_text().lower()
+        for fragment in ("Bash", "Read", "{", "'q'"):
+            assert fragment not in entry["error"]
+
+    async def test_partial_turn_error_is_truncated(self, tmp_path, activity_log_path):
+        from src.error_utils import PartialTurnError
+
+        await self._execute(tmp_path, error=PartialTurnError(["WebSearch({'q': 'LEAK'})"] * 100))
+        [entry] = self._entries(activity_log_path)
+        assert "WebSearch" in entry["error"]
+        assert len(entry["error"]) <= 300
+        assert "LEAK" not in entry["error"]
+
     async def test_rate_limit_exception_is_rate_limited(self, tmp_path, activity_log_path):
         await self._execute(tmp_path, error=RuntimeError("You've hit your limit · resets 5am (UTC)"))
         [entry] = self._entries(activity_log_path)
         assert entry["outcome"] == "rate_limited"
+        assert "error" not in entry
 
     async def test_one_entry_per_run_including_circuit_breaker(self, tmp_path, activity_log_path):
         scheduler = await self._execute(tmp_path, runs=5, error=RuntimeError("boom"))

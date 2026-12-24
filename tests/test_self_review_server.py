@@ -73,6 +73,12 @@ def scheduler(monkeypatch):
     return sched
 
 
+@pytest.fixture(autouse=True)
+def superuser_env(monkeypatch):
+    # Spaces and empty items are tolerated, as in config.load_config().
+    monkeypatch.setenv("SUPERUSER_IDS", f" {ME} , {OTHER_SUPER} ,,")
+
+
 @pytest.fixture
 def add(activity_log_path):
     """Append an entry to the activity log, *days_ago* days in the past."""
@@ -141,6 +147,68 @@ class TestReport:
         content = activity_log_path.read_text()
         assert "ancient" not in content
         assert "recent" in content
+
+
+class TestAccess:
+    """Checked at run time: a hand-edited tasks.yaml skips owner-tier
+    validation, and legacy ownerless tasks run with no user."""
+
+    @pytest.fixture(autouse=True)
+    def _data(self, add, scheduler):
+        scheduler.list_tasks.return_value = [_definition("secret_task", enabled=False)]
+        add("task", task_id="secret_task", outcome="failed", duration_s=1,
+            error_category="internal", error="secret_error")
+        add("message", user_id=ME, outcome="ok", duration_s=1, text="secret_text")
+        add("message", user_id="U_AUTH", outcome="failed", duration_s=1, error_category="secret_category")
+
+    async def _assert_denied(self, user_id):
+        with _as_user(user_id):
+            result = await _report({})
+        assert result["is_error"] is True
+        assert len(result["content"]) == 1
+        text = result["content"][0]["text"]
+        assert "superuser" in text.lower()
+        assert "secret" not in text
+        assert "stale_tasks" not in text
+
+    @pytest.mark.parametrize("user_id", ["U_AUTH", None, "", "U_SUP", ME.lower()])
+    async def test_non_superuser_is_denied(self, user_id):
+        await self._assert_denied(user_id)
+
+    @pytest.mark.parametrize("raw", [None, "", " , "])
+    async def test_nobody_is_allowed_without_superusers(self, monkeypatch, raw):
+        if raw is None:
+            monkeypatch.delenv("SUPERUSER_IDS")
+        else:
+            monkeypatch.setenv("SUPERUSER_IDS", raw)
+        for user_id in (ME, None, ""):
+            await self._assert_denied(user_id)
+
+    async def test_superuser_ids_are_read_at_call_time(self, monkeypatch):
+        assert "secret_task" in (await _run(ME))["tasks"]
+        monkeypatch.setenv("SUPERUSER_IDS", "U_NEW")
+        await self._assert_denied(ME)
+        assert "secret_task" in (await _run("U_NEW"))["tasks"]
+
+
+class TestDaysValidation:
+    """The handler enforces the range itself, not just the schema."""
+
+    @pytest.mark.parametrize("days", [0, -1, 31, 365, 7.5, "7", "abc", True, [7]])
+    async def test_invalid_days_is_an_error(self, add, days):
+        add("task", task_id="some_task", outcome="reported", duration_s=1)
+        with _as_user(ME):
+            result = await _report({"days": days})
+        assert result["is_error"] is True
+        text = result["content"][0]["text"]
+        assert "days" in text
+        assert "1" in text and "30" in text
+        assert "some_task" not in text
+
+    @pytest.mark.parametrize("days", [1, 30])
+    async def test_range_limits_are_accepted(self, add, days):
+        add("task", task_id="t", outcome="reported", duration_s=1)
+        assert (await _run(days=days))["tasks"]["t"]["runs"] == 1
 
 
 class TestTasks:
@@ -226,13 +294,6 @@ class TestMessages:
         theirs = await _run(OTHER_SUPER)
         assert [r["text"] for r in theirs["messages"]["requests"]] == ["theirs"]
         assert "mine" not in json.dumps(theirs)
-
-    async def test_unknown_requester_gets_no_text(self, add):
-        """Legacy ownerless tasks run with no user."""
-        add("message", user_id=ME, outcome="ok", duration_s=1, text="mine")
-        messages = (await _run(None))["messages"]
-        assert messages["total"] == 1
-        assert messages["requests"] == []
 
     async def test_newest_first_capped_at_100(self, add):
         for i in range(105):
