@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
 from slack_bolt.async_app import AsyncApp
 
+from . import activity_log
 from .authorized_users import (
     AUTHORIZED_MCP_SERVERS,
     EVERYONE_MCP_SERVERS,
@@ -19,6 +21,7 @@ from .authorized_users import (
 from .mcp.shopping_list_server import _get_store, build_shopping_list_blocks
 from .claude_client import ClaudeManager
 from .config import Config
+from .error_utils import classify_error
 from .message_utils import (
     extract_image_paths,
     extract_large_code_blocks,
@@ -62,6 +65,7 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
         cleaned_text = strip_bot_mention(text, str(bot_info["id"]))
         if not cleaned_text:
             return
+        typed_text = cleaned_text  # before attachments are appended
 
         thread_ts = event.get("thread_ts") or event["ts"]
 
@@ -176,6 +180,11 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
             event_id, placeholder_ts, placeholder_channel,
         )
 
+        # Only superusers' own text is kept in the activity log.
+        activity: dict[str, Any] = {"user_id": user_id}
+        if superuser:
+            activity["text"] = typed_text[:500]
+        started = time.monotonic()
         try:
             result = await claude_manager.send_message(
                 thread_ts, cleaned_text, thread_context=thread_context,
@@ -240,7 +249,16 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
                 )
                 for chunk in chunks[1:]:
                     await say(text=chunk, thread_ts=thread_ts)
+            activity_log.record(
+                "message", outcome="ok",
+                duration_s=round(time.monotonic() - started, 2), **activity,
+            )
         except Exception as exc:
+            # Recorded first: the error reply below can fail too.
+            activity_log.record(
+                "message", outcome="failed", error_category=classify_error(exc).category,
+                duration_s=round(time.monotonic() - started, 2), **activity,
+            )
             await client.chat_update(
                 channel=placeholder_channel, ts=placeholder_ts,
                 text=format_error_message(exc),

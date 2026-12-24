@@ -16,8 +16,9 @@ from zoneinfo import ZoneInfo
 import yaml
 from croniter import croniter
 
+from . import activity_log
 from .authorized_users import AUTHORIZED_MCP_SERVERS, EVERYONE_MCP_SERVERS, FILESYSTEM_TOOLS
-from .error_utils import classify_error
+from .error_utils import PartialTurnError, classify_error
 
 if TYPE_CHECKING:
     from .claude_client import ClaudeManager
@@ -263,6 +264,8 @@ class TaskScheduler:
 
         logger.info("Executing scheduled task: %s (%s)", task.name, task_id)
 
+        started = time.monotonic()
+        activity: dict[str, Any] | None = None  # stays None if the run is cancelled
         try:
             # The task runs as its owner: user_id scopes per-user tools (e.g.
             # memory) to the owner; legacy ownerless tasks run with no user.
@@ -285,6 +288,7 @@ class TaskScheduler:
             if reset_time is not None or "hit your limit" in response.lower():
                 if reset_time is None:
                     reset_time = datetime.now(timezone.utc) + timedelta(hours=1)
+                activity = {"outcome": "rate_limited"}
                 await self._pause_all_for_rate_limit(reset_time)
                 return
 
@@ -303,6 +307,12 @@ class TaskScheduler:
                 self._save_tasks()
                 logger.info("One-time task %s auto-disabled after execution", task_id)
 
+            if task.output != "dm":
+                activity = {"outcome": "silent"}
+            elif NOTHING_TO_REPORT in response:
+                activity = {"outcome": "nothing_to_report"}
+            else:
+                activity = {"outcome": "reported"}
             logger.info("Task %s completed successfully", task_id)
         except Exception as exc:
             classified = classify_error(exc)
@@ -318,9 +328,19 @@ class TaskScheduler:
                 if reset_time is None:
                     # Could not parse reset time — fall back to 1-hour pause
                     reset_time = datetime.now(timezone.utc) + timedelta(hours=1)
+                activity = {"outcome": "rate_limited"}
                 await self._pause_all_for_rate_limit(reset_time)
                 # Don't count this as a task-specific failure
                 return
+
+            # PartialTurnError's message includes tool inputs; keep only the names.
+            if isinstance(exc, PartialTurnError):
+                error_msg = ", ".join(call.split("(", 1)[0] for call in exc.tool_calls)
+            activity = {
+                "outcome": "failed",
+                "error_category": classified.category,
+                "error": error_msg[:300],
+            }
 
             state.consecutive_failures += 1
             if state.consecutive_failures >= 5:
@@ -337,6 +357,11 @@ class TaskScheduler:
                     user_id=task.created_by,
                 )
         finally:
+            if activity is not None:
+                activity_log.record(
+                    "task", task_id=task_id,
+                    duration_s=round(time.monotonic() - started, 2), **activity,
+                )
             self._executing_ids.discard(task_id)
             await self._claude_manager.remove_session(thread_ts)
             self._save_state()

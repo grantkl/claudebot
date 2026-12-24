@@ -49,7 +49,7 @@ Three tiers, determined by `SUPERUSER_IDS` and `AUTHORIZED_USER_IDS` env vars. N
 
 | Tier | Model | MCP Servers | Blocked Tools | Rate Limited |
 |---|---|---|---|---|
-| Superuser | opus | sonos + homekit + gmail + calendar + scheduler + flights + flight_watch + seats_aero + stocks + web_search + shopping_list + webull | None | No |
+| Superuser | opus | sonos + homekit + gmail + calendar + scheduler + flights + flight_watch + seats_aero + stocks + web_search + shopping_list + webull + self_review | None | No |
 | Authorized | sonnet | sonos + homekit + flights + flight_watch + scheduler + stocks + web_search + shopping_list | Bash, Read, Edit, Write, Glob, Grep | No |
 | Everyone else | haiku | stocks + web_search | Bash, Read, Edit, Write, Glob, Grep | Yes |
 
@@ -78,6 +78,7 @@ When `ENABLE_MCP=true`, MCP servers are built once at startup and selectively in
 - **Gmail** — conditionally loaded when both `GMAIL_CREDENTIALS_FILE` and `GMAIL_TOKEN_FILE` are set; list, search, read, star/unstar, and mark-as-read (no send). Superuser-only. OAuth setup: `python scripts/gmail-auth.py`
 - **Calendar** — conditionally loaded when both `GMAIL_CREDENTIALS_FILE` and `GMAIL_TOKEN_FILE` are set; uses the same Google OAuth2 credentials as Gmail with the calendar scope. Superuser-only. Tools: calendar_list_events, calendar_get_event, calendar_create_event, calendar_update_event, calendar_delete_event.
 - **Scheduler** — conditionally loaded when `SCHEDULER_ENABLED=true`; manages autonomous background tasks (email digests, smart home routines, custom prompts) on cron schedules or polling intervals. Superuser and authorized tiers (non-superusers can only manage their own tasks). Tasks defined in `config/tasks.yaml`, state persisted in `data/scheduler_state.json`.
+- **Self Review** — registered with the scheduler (`SCHEDULER_ENABLED=true`); read-only report on the bot's own activity (task outcomes and errors, stale tasks, message failures, the requester's own recent messages), built from the activity log. Superuser-only: the tool itself also checks `SUPERUSER_IDS` on every call. Tools: self_review_report.
 - **Memory** — conditionally loaded when `MEMORY_MCP_URL` is set (docker-compose: `http://memory:8765/mcp`, the shared `mcp-memory-service` container). Sessions never reach that server directly: `src/mcp/memory_server.py` is an in-process proxy exposing `memory_store`, `memory_search`, `memory_list` and `memory_delete` (by hash). It scopes every call to the requesting user's tag (their Slack user ID, the existing tag convention): stores always add it and refuse tags that look like another user's ID; searches/lists always filter with it (`tag_match=all`); deletes only succeed for memories tagged to the requester. Scheduled tasks use their owner's scope; legacy ownerless tasks use the `scope-system` tag. Memories with no user tag are no longer reachable. Superuser and authorized tiers.
 - **Flights** — conditionally loaded when `FLIGHTS_ENABLED=true`; subprocess stdio MCP server (`@privilegemendes/amadeus-mcp-server`) using the official Amadeus API. Available to superuser and authorized tiers (not free-tier users, since API calls have cost). Tools: search-flights, search-airports, flight-price-analysis, flight-inspiration, airport-routes, nearest-airports.
 - **Flight Watch** — conditionally loaded when `FLIGHTS_ENABLED=true`; manages flight price watches with automatic periodic checks. Supports both route-based watches (origin/destination on flexible dates) and specific flight tracking by airline and flight number for booked itineraries. Superuser and authorized tiers. Tools: flight_watch_add, flight_watch_list, flight_watch_remove, flight_watch_record, flight_watch_history.
@@ -113,6 +114,10 @@ tasks:
 **Management:** Users manage tasks via Slack conversation using scheduler MCP tools (`scheduler_list_tasks`, `scheduler_get_task`, `scheduler_add_task`, `scheduler_update_task`, `scheduler_remove_task`, `scheduler_pause_task`, `scheduler_resume_task`, `scheduler_trigger_task`, `scheduler_reload`). Superusers may update/remove/pause/resume/trigger any task; everyone else only their own. Adding a task with an existing id is refused.
 
 **Circuit breaker:** Tasks that fail 5 consecutive times are auto-paused with a DM notification.
+
+**Activity log:** `src/activity_log.py` appends one JSON line per scheduled task run and per handled Slack message to `data/activity.jsonl`. Entries older than 60 days are pruned each time `self_review_report` runs. Recorded: timestamp, task or user ID, outcome, duration, error category, the task error (first 300 characters; tool names only for a `PartialTurnError`), and the message text for superusers only (first 500 characters, no attachments). Never recorded: task prompts, Claude's responses, or other users' message text.
+
+**Weekly self-review:** the weekly task that calls `self_review_report` lives in the gitignored `config/tasks.yaml`, so it is set up per deployment. It needs `mcp_servers: [self_review]` and `created_by` set to a superuser's Slack ID; without that the tool denies access.
 
 ### Webhook Server
 

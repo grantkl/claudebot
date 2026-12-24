@@ -57,6 +57,11 @@ def build_mcp_servers() -> dict[str, McpServerConfig]:
             name="scheduler", version="1.0.0", tools=SCHEDULER_TOOLS
         )
 
+        from .self_review_server import SELF_REVIEW_TOOLS
+        servers["self_review"] = create_sdk_mcp_server(
+            name="self_review", version="1.0.0", tools=SELF_REVIEW_TOOLS
+        )
+
     gmail_creds = os.environ.get("GMAIL_CREDENTIALS_FILE")
     gmail_token = os.environ.get("GMAIL_TOKEN_FILE")
     if gmail_creds and gmail_token:
