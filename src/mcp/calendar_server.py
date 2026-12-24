@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 from datetime import datetime, timezone
 from typing import Any
 
 from claude_agent_sdk import SdkMcpTool, tool
+
+from .google_auth import load_google_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -17,32 +18,14 @@ _calendar_service: Any = None
 
 
 def _get_calendar_service() -> Any:
-    """Load Calendar API credentials and return a cached service object.
-
-    Auto-refreshes expired tokens and writes them back to disk.
-    """
+    """Return a cached Calendar API service object."""
     global _calendar_service
     if _calendar_service is not None:
         return _calendar_service
 
-    from google.auth.transport.requests import Request
-    from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
 
-    creds_file = os.environ["GMAIL_CREDENTIALS_FILE"]
-    token_file = os.environ["GMAIL_TOKEN_FILE"]
-
-    creds = Credentials.from_authorized_user_file(
-        token_file,
-        scopes=["https://www.googleapis.com/auth/calendar"],
-    )
-
-    if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-        with open(token_file, "w") as f:
-            f.write(creds.to_json())
-
-    _calendar_service = build("calendar", "v3", credentials=creds)
+    _calendar_service = build("calendar", "v3", credentials=load_google_credentials())
     return _calendar_service
 
 

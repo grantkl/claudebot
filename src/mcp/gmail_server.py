@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 from claude_agent_sdk import SdkMcpTool, tool
 
 from ..error_utils import classify_error
+from .google_auth import load_google_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -22,32 +23,14 @@ _gmail_service: Any = None
 
 
 def _get_gmail_service() -> Any:
-    """Load Gmail API credentials and return a cached service object.
-
-    Auto-refreshes expired tokens and writes them back to disk.
-    """
+    """Return a cached Gmail API service object."""
     global _gmail_service
     if _gmail_service is not None:
         return _gmail_service
 
-    from google.auth.transport.requests import Request
-    from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
 
-    creds_file = os.environ["GMAIL_CREDENTIALS_FILE"]
-    token_file = os.environ["GMAIL_TOKEN_FILE"]
-
-    creds = Credentials.from_authorized_user_file(
-        token_file,
-        scopes=["https://www.googleapis.com/auth/gmail.modify"],
-    )
-
-    if creds.expired and creds.refresh_token:
-        creds.refresh(Request())
-        with open(token_file, "w") as f:
-            f.write(creds.to_json())
-
-    _gmail_service = build("gmail", "v1", credentials=creds)
+    _gmail_service = build("gmail", "v1", credentials=load_google_credentials())
     return _gmail_service
 
 
