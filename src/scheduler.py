@@ -293,9 +293,12 @@ class TaskScheduler:
             state.consecutive_failures = 0
 
             # Send DM if response is actionable
+            outcome = "silent"
             if task.output == "dm" and NOTHING_TO_REPORT not in response:
-                await self._send_dm(response, task.name, user_id=task.created_by)
+                delivered = await self._send_dm(response, task.name, user_id=task.created_by)
+                outcome = "reported" if delivered else "delivery_failed"
             elif task.output == "dm":
+                outcome = "nothing_to_report"
                 logger.info("Task %s DM suppressed (NOTHING_TO_REPORT). Response: %s", task_id, response[:200])
 
             # Auto-disable one-time tasks after successful execution
@@ -304,12 +307,7 @@ class TaskScheduler:
                 self._save_tasks()
                 logger.info("One-time task %s auto-disabled after execution", task_id)
 
-            if task.output != "dm":
-                activity = {"outcome": "silent"}
-            elif NOTHING_TO_REPORT in response:
-                activity = {"outcome": "nothing_to_report"}
-            else:
-                activity = {"outcome": "reported"}
+            activity = {"outcome": outcome}
             logger.info("Task %s completed successfully", task_id)
         except Exception as exc:
             classified = classify_error(exc)
@@ -360,18 +358,24 @@ class TaskScheduler:
             await self._claude_manager.remove_session(thread_ts)
             self._save_state()
 
-    async def _send_dm(self, text: str, task_name: str, user_id: str | None = None) -> None:
-        """Send a DM to a specific user, or broadcast to all superusers if user_id is None."""
+    async def _send_dm(self, text: str, task_name: str, user_id: str | None = None) -> bool:
+        """Send a DM to a specific user, or broadcast to all superusers if user_id is None.
+
+        Returns whether at least one recipient got it.
+        """
         from slack_sdk.web.async_client import AsyncWebClient
 
         client = AsyncWebClient(token=self._slack_token)
         message = f"*[{task_name}]*\n{text}"
         recipients = [user_id] if user_id else list(self._config.superuser_ids)
+        delivered = False
         for recipient in recipients:
             try:
                 await client.chat_postMessage(channel=recipient, text=message, unfurl_links=False, unfurl_media=False)
+                delivered = True
             except Exception:
                 logger.exception("Failed to send DM to %s", recipient)
+        return delivered
 
     # --- Rate limit handling ---
 
@@ -553,7 +557,11 @@ class TaskScheduler:
         result = []
         for task_id, task in self._tasks.items():
             state = self._state.get(task_id, TaskState())
-            next_run = self._compute_next_run(task, state)
+            schedule_error = None
+            try:
+                next_run = self._compute_next_run(task, state)
+            except (ValueError, AttributeError) as e:  # croniter; the latter if cron isn't a string
+                next_run, schedule_error = None, str(e)
             next_run_str = (
                 datetime.fromtimestamp(next_run, tz=self._tz).isoformat()
                 if next_run is not None
@@ -567,6 +575,7 @@ class TaskScheduler:
                 "rate_limit_paused": state.rate_limit_paused,
                 "schedule": task.cron or f"every {task.interval_seconds}s",
                 "next_run": next_run_str,
+                "schedule_error": schedule_error,
                 "last_run": state.last_run_time,
                 "consecutive_failures": state.consecutive_failures,
                 "model": task.model,

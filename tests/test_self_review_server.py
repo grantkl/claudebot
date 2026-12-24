@@ -58,7 +58,7 @@ def _definition(task_id: str, **overrides: Any) -> dict[str, Any]:
     """A task as returned by TaskScheduler.list_tasks()."""
     return {
         "id": task_id, "name": f"Name of {task_id}", "enabled": True, "paused": False,
-        "rate_limit_paused": False, "schedule": "0 7 * * *", "next_run": None,
+        "rate_limit_paused": False, "schedule": "0 7 * * *", "next_run": None, "schedule_error": None,
         "last_run": None, "consecutive_failures": 0, "model": "sonnet",
         "mcp_servers": [], "output": "dm", "run_once": False, "created_by": ME,
         **overrides,
@@ -115,7 +115,7 @@ class TestReport:
         assert report["tasks"] == {}
         assert report["stale_tasks"] == []
         assert report["messages"] == {
-            "total": 0, "failed": 0, "failures_by_category": {}, "requests": [],
+            "total": 0, "failed": 0, "rate_limited": 0, "failures_by_category": {}, "requests": [],
         }
 
     async def test_uninitialized_scheduler_is_an_error(self, monkeypatch):
@@ -268,6 +268,38 @@ class TestStaleTasks:
         ]
         assert [t["id"] for t in (await _run())["stale_tasks"]] == ["broken"]
 
+    async def test_finished_one_time_tasks_are_not_stale(self, scheduler):
+        """A one-time task disables itself after its successful run."""
+        scheduler.list_tasks.return_value = [
+            _definition("done", run_once=True, enabled=False, last_run="2026-12-01T07:00:00+0000"),
+            _definition("never_ran", run_once=True, enabled=False),
+            _definition("broken", run_once=True, paused=True, consecutive_failures=5),
+        ]
+        stale = {t["id"]: t["reason"] for t in (await _run())["stale_tasks"]}
+        assert set(stale) == {"never_ran", "broken"}
+        assert "disabled" in stale["never_ran"]
+        assert "paused" in stale["broken"]
+
+    async def test_invalid_schedule_is_stale_and_report_still_works(self, add, monkeypatch, tmp_path):
+        """Uses the real scheduler: list_tasks() must survive the bad cron."""
+        from src.scheduler import TaskScheduler
+
+        tasks_file = tmp_path / "tasks.yaml"
+        tasks_file.write_text(json.dumps({"tasks": [
+            {"id": "bad", "name": "Bad", "prompt": "p", "cron": "nope"},
+            {"id": "good", "name": "Good", "prompt": "p", "cron": "0 7 * * *"},
+        ]}))
+        config = MagicMock(scheduler_timezone="UTC", scheduler_concurrency=1)
+        monkeypatch.setattr(scheduler_server, "_scheduler", TaskScheduler(
+            config, MagicMock(), "xoxb-test", str(tasks_file), str(tmp_path / "state.json"),
+        ))
+        add("task", task_id="good", outcome="reported", duration_s=1)
+        report = await _run()
+        assert report["tasks"]["good"]["runs"] == 1
+        [stale] = report["stale_tasks"]
+        assert (stale["id"], stale["name"]) == ("bad", "Bad")
+        assert "invalid schedule" in stale["reason"]
+
 
 class TestMessages:
     async def test_totals_and_failures_by_category(self, add):
@@ -281,6 +313,14 @@ class TestMessages:
         assert messages["total"] == 5
         assert messages["failed"] == 3
         assert messages["failures_by_category"] == {"internal": 2, "network_error": 1}
+
+    async def test_rate_limited_is_counted_separately(self, add):
+        add("message", user_id=ME, outcome="ok", duration_s=1, text="hi")
+        add("message", user_id=ME, outcome="rate_limited", duration_s=1, text="x")
+        add("message", user_id="U_X", outcome="failed", duration_s=1, error_category="internal")
+        messages = (await _run())["messages"]
+        assert (messages["total"], messages["failed"], messages["rate_limited"]) == (3, 1, 1)
+        assert messages["failures_by_category"] == {"internal": 1}
 
     async def test_only_requesting_superusers_text(self, add):
         add("message", 2, user_id=ME, outcome="ok", duration_s=1, text="mine")

@@ -6,7 +6,8 @@ Report shape:
                           "avg_duration_s", "last_error",
                           "name", "enabled"}},   # last two only if it still exists
       "stale_tasks": [{"id", "name", "reason"}],
-      "messages": {"total", "failed", "failures_by_category": {category: count},
+      "messages": {"total", "failed", "rate_limited",
+                   "failures_by_category": {category: count},
                    "requests": [{"ts", "text", "outcome"}]},
     }
 """
@@ -56,7 +57,11 @@ def _stale_tasks(definitions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     stale = []
     for d in definitions:
         failures = d["consecutive_failures"]
-        if not d["enabled"]:
+        if d["run_once"] and not d["enabled"] and d["last_run"]:
+            continue  # one-time task that ran and disabled itself
+        if d["schedule_error"]:
+            reason = f"invalid schedule: {d['schedule_error']}"
+        elif not d["enabled"]:
             reason = "disabled"
         # Only the circuit breaker counts: manual pauses are deliberate and
         # rate-limit pauses lift themselves.
@@ -78,6 +83,7 @@ def _summarize_messages(entries: list[dict[str, Any]], requester: str) -> dict[s
     return {
         "total": len(entries),
         "failed": len(failed),
+        "rate_limited": sum(e["outcome"] == "rate_limited" for e in entries),
         "failures_by_category": Counter(e["error_category"] for e in failed),
         "requests": requests[:_MAX_REQUESTS],
     }
@@ -86,7 +92,7 @@ def _summarize_messages(entries: list[dict[str, Any]], requester: str) -> dict[s
 @tool(
     "self_review_report",
     "Report on the bot's own recent activity: scheduled task outcomes and errors, "
-    "stale tasks (disabled or auto-paused), message failures, and your own recent "
+    "stale tasks (disabled, auto-paused or invalid schedule), message failures, and your own recent "
     "requests. Read-only. Superusers only.",
     {
         "type": "object",

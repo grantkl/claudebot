@@ -435,6 +435,21 @@ class TestTaskOwnership:
         }
         assert channels == {"U_S1", "U_S2"}
 
+    @pytest.mark.parametrize("failing,delivered", [
+        (set(), True), ({"U_S1"}, True), ({"U_S1", "U_S2"}, False),
+    ])
+    async def test_send_dm_reports_delivery(self, tmp_path, failing, delivered):
+        """Delivered means at least one recipient got it."""
+        async def post(channel, **kwargs):
+            if channel in failing:
+                raise RuntimeError("channel_not_found")
+
+        scheduler = _make_scheduler(tmp_path, tasks=[], superuser_ids={"U_S1", "U_S2"})
+        client = MagicMock(chat_postMessage=AsyncMock(side_effect=post))
+        with patch("slack_sdk.web.async_client.AsyncWebClient", return_value=client):
+            assert await scheduler._send_dm("test message", "Test Task") is delivered
+        assert client.chat_postMessage.await_count == 2
+
     async def test_execute_task_superuser_creator(self, tmp_path):
         task_data = {**_sample_task_data(), "created_by": "U_SUPER"}
         scheduler = _make_scheduler(
@@ -1127,6 +1142,16 @@ class TestRateLimitStatePersistence:
         result = scheduler.list_tasks()
         assert result[0]["rate_limit_paused"] is True
 
+    @pytest.mark.parametrize("cron", ["nope", "99 * * * *", "0 0 31 2 *", 5])
+    def test_list_tasks_survives_invalid_cron(self, tmp_path, cron):
+        good = _sample_task_data()
+        bad = {**good, "id": "bad", "cron": cron}
+        listed = {t["id"]: t for t in _make_scheduler(tmp_path, tasks=[bad, good]).list_tasks()}
+        assert listed["bad"]["next_run"] is None
+        assert listed["bad"]["schedule_error"]
+        assert listed["test_task"]["next_run"] is not None
+        assert listed["test_task"]["schedule_error"] is None
+
     def test_get_task_includes_rate_limit_paused(self, tmp_path):
         tasks = [_sample_task_data()]
         scheduler = _make_scheduler(tmp_path, tasks=tasks)
@@ -1177,6 +1202,22 @@ class TestActivityRecording:
         assert entry["duration_s"] >= 0
         assert "error" not in entry
         assert "SECRET" not in activity_log_path.read_text()
+
+    async def test_undelivered_dm_is_delivery_failed(self, tmp_path, activity_log_path):
+        scheduler = _make_scheduler(tmp_path, tasks=[{**_sample_task_data(), "created_by": "U1"}])
+        scheduler._state["test_task"] = TaskState(consecutive_failures=3)
+        scheduler._claude_manager.send_message = AsyncMock(return_value=_mock_result("news"))
+        client = AsyncMock()
+        client.chat_postMessage = AsyncMock(side_effect=RuntimeError("channel_not_found"))
+        with patch("slack_sdk.web.async_client.AsyncWebClient", return_value=client):
+            await scheduler._execute_task(scheduler._tasks["test_task"])
+        [entry] = self._entries(activity_log_path)
+        assert entry["outcome"] == "delivery_failed"
+        # The run itself still counts as a success: no retry, pause or failure count.
+        client.chat_postMessage.assert_awaited_once()
+        state = scheduler._state["test_task"]
+        assert (state.consecutive_failures, state.paused) == (0, False)
+        assert state.last_run_time is not None
 
     async def test_failure_records_category_and_error(self, tmp_path, activity_log_path):
         await self._execute(tmp_path, error=ConnectionError("bridge unreachable"))

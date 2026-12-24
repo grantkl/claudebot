@@ -6,6 +6,7 @@ import importlib.util
 import json
 import logging
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -143,3 +144,50 @@ class TestPrune:
         activity_log.prune()
         activity_log.record("task", task_id="new")
         assert _ids(activity_log.read_since(7)) == ["kept", "new"]
+
+    def test_failure_is_logged_not_raised(self, activity_log_path, monkeypatch, caplog):
+        _write(activity_log_path, _line(61, task_id="old"))
+        monkeypatch.setattr(activity_log.os, "replace", _raise_os_error)
+        with caplog.at_level(logging.WARNING):
+            activity_log.prune()
+        assert any(r.name == "src.activity_log" for r in caplog.records)
+
+
+def _raise_os_error(*args, **kwargs):
+    raise OSError("disk full")
+
+
+class TestDailyPrune:
+    """record() prunes at most once a day, for bots that stay up for weeks."""
+
+    @pytest.fixture
+    def clock(self, monkeypatch):
+        now = [1000.0]
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
+        return now
+
+    def test_record_prunes_once_a_day(self, activity_log_path, clock):
+        activity_log.prune()
+        _write(activity_log_path, _line(61, task_id="old"))
+        clock[0] += 86400 - 1
+        activity_log.record("task", task_id="a")
+        assert "old" in activity_log_path.read_text()
+        clock[0] += 2
+        activity_log.record("task", task_id="b")
+        assert _ids(activity_log.read_since(365)) == ["a", "b"]
+
+    def test_prune_failure_keeps_the_entry_and_is_not_retried_every_time(
+        self, activity_log_path, clock, monkeypatch,
+    ):
+        calls = []
+
+        def fail(*args):
+            calls.append(args)
+            raise OSError("disk full")
+
+        _write(activity_log_path, _line(61, task_id="old"))
+        monkeypatch.setattr(activity_log.os, "replace", fail)
+        activity_log.record("task", task_id="a")
+        activity_log.record("task", task_id="b")
+        assert _ids(activity_log.read_since(7)) == ["a", "b"]
+        assert len(calls) == 1
