@@ -591,6 +591,30 @@ class TestTaskExecutionTier:
         assert kwargs["superuser"] is True
 
 
+class TestAutoRecall:
+    async def _run(self, tmp_path, created_by, mcp_servers):
+        task_data = {**_sample_task_data(), "mcp_servers": mcp_servers, "created_by": created_by}
+        scheduler = _make_scheduler(tmp_path, tasks=[task_data], authorized_user_ids={"U_AUTH"})
+        scheduler._claude_manager.send_message = AsyncMock(return_value=_mock_result(NOTHING_TO_REPORT))
+        await scheduler._execute_task(scheduler._tasks["test_task"])
+        return scheduler._claude_manager.send_message.call_args.kwargs
+
+    @pytest.mark.parametrize("created_by", ["U_AUTH", "U_SUPER"])
+    async def test_owned_memory_task_recalls_but_is_never_captured(self, tmp_path, created_by):
+        kwargs = await self._run(tmp_path, created_by, ["sonos", "memory"])
+        assert kwargs.get("auto_recall") is True
+        assert kwargs.get("typed_text") is None
+
+    @pytest.mark.parametrize("created_by,mcp_servers", [
+        (None, ["memory"]),     # legacy task: no user whose memories to recall
+        ("U_AUTH", ["sonos"]),  # memory not requested
+    ])
+    async def test_no_recall_without_owner_or_memory(self, tmp_path, created_by, mcp_servers):
+        kwargs = await self._run(tmp_path, created_by, mcp_servers)
+        assert not kwargs.get("auto_recall")
+        assert kwargs.get("typed_text") is None
+
+
 # ---------------------------------------------------------------------------
 # Scheduler tier server sets match Slack's (single source of truth)
 # ---------------------------------------------------------------------------

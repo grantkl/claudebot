@@ -63,10 +63,17 @@ from claude_agent_sdk import (
     ToolUseBlock,
 )
 
+from . import auto_memory
 from .config import Config
 from .error_utils import PartialTurnError, classify_error
 
 logger = logging.getLogger(__name__)
+
+# Capture a user's pending text after they have been idle this long.
+CAPTURE_IDLE_SECONDS = 600
+# How long shutdown waits for outstanding captures.
+CAPTURE_SHUTDOWN_TIMEOUT_SECONDS = 8
+CAPTURE_MAX_ATTEMPTS = 3
 
 
 def _format_ask_user_question(tool_input: dict) -> str:
@@ -103,6 +110,23 @@ class SessionEntry:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # User of the in-flight turn, visible to tool handlers via current_user_id().
     requester: _Requester = field(default_factory=_Requester)
+    # Users whose memories were already recalled in this session.
+    recalled_users: set[str] = field(default_factory=set)
+
+
+@dataclass(eq=False)
+class _TypedText:
+    text: str
+    ready: bool = False  # its turn succeeded
+    attempts: int = 0  # captures that failed to save it
+
+
+@dataclass
+class _CaptureQueue:
+    """One user's typed text awaiting capture, in typing order."""
+    items: list[_TypedText] = field(default_factory=list)
+    last_active: float = 0.0
+    task: asyncio.Task[None] | None = None
 
 
 class ClaudeManager:
@@ -110,6 +134,8 @@ class ClaudeManager:
         self._config = config
         self._sessions: dict[str, SessionEntry] = {}
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._capture_queues: dict[str, _CaptureQueue] = {}
+        self._capture_deadline: float | None = None
 
         self._mcp_servers: dict[str, Any] = {}
         if self._config.enable_mcp:
@@ -134,6 +160,7 @@ class ClaudeManager:
                 pass
         for thread_ts in list(self._sessions):
             await self._remove_session(thread_ts)
+        await self.finish_captures()
 
     def has_session(self, thread_ts: str) -> bool:
         return thread_ts in self._sessions
@@ -153,18 +180,36 @@ class ClaudeManager:
     async def remove_session(self, thread_ts: str) -> None:
         await self._remove_session(thread_ts)
 
-    async def send_message(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, _retry: bool = True) -> SendMessageResult:
+    async def send_message(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, typed_text: str | None = None, auto_recall: bool = False, _retry: bool = True) -> SendMessageResult:
+        # Set only when this turn may use the user's memories.
+        memory_user = (
+            user_id if "memory" in self._mcp_servers and "memory" in (mcp_server_names or ()) else None
+        )
+        typed: _TypedText | None = None
+        if typed_text and memory_user and _retry:  # a retry is the same message
+            # Queued now to keep typing order; captured only if the turn succeeds.
+            typed = _TypedText(typed_text)
+            queue = self._capture_queues.setdefault(memory_user, _CaptureQueue())
+            queue.items.append(typed)
+            queue.last_active = time.time()
         _token = _current_user_id.set(user_id)
         try:
-            return await self._send_message_impl(
+            result = await self._send_message_impl(
                 thread_ts, text, thread_context=thread_context,
                 model=model, mcp_server_names=mcp_server_names,
                 images=images,
                 disallowed_tools=disallowed_tools, authorized=authorized,
                 superuser=superuser, user_id=user_id, user_name=user_name,
-                _retry=_retry,
+                typed_text=typed_text, auto_recall=auto_recall,
+                memory_user=memory_user, _retry=_retry,
             )
+            if typed:
+                typed.ready = True
+                queue.last_active = time.time()
+            return result
         finally:
+            if typed and not typed.ready:
+                queue.items.remove(typed)
             _current_user_id.reset(_token)
 
     async def _create_session(self, model: str | None, mcp_server_names: set[str] | None, disallowed_tools: list[str] | None, authorized: bool, superuser: bool) -> SessionEntry:
@@ -387,7 +432,7 @@ class ClaudeManager:
             requester=requester,
         )
 
-    async def _send_message_impl(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, _retry: bool = True) -> SendMessageResult:
+    async def _send_message_impl(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, typed_text: str | None = None, auto_recall: bool = False, memory_user: str | None = None, _retry: bool = True) -> SendMessageResult:
         """Body of send_message; wrapped by send_message to manage _current_user_id contextvar."""
         while True:
             entry = self._sessions.get(thread_ts)
@@ -427,6 +472,13 @@ class ClaudeManager:
                 logger.info("Session %s user=%s query (%d chars): %s", thread_ts, user_name or user_id or "unknown", len(query_text), query_text[:500])
 
                 entry.last_accessed = time.time()
+
+                # Added after the log line above: memory contents must not be logged.
+                if auto_recall and memory_user and memory_user not in entry.recalled_users:
+                    entry.recalled_users.add(memory_user)
+                    memories = await auto_memory.recall(memory_user, typed_text or text)
+                    if memories:
+                        query_text = memories + "\n\n" + query_text
 
                 # Tools run during this turn; a failure after any of them ran
                 # must not re-run the prompt (could repeat side effects).
@@ -525,7 +577,8 @@ class ClaudeManager:
                             model=model, mcp_server_names=mcp_server_names,
                             images=images, disallowed_tools=disallowed_tools,
                             authorized=authorized, superuser=superuser,
-                            user_id=user_id, user_name=user_name, _retry=False,
+                            user_id=user_id, user_name=user_name,
+                            typed_text=typed_text, auto_recall=auto_recall, _retry=False,
                         )
                     logger.exception(
                         "Error in Claude session for thread %s (retry exhausted) [%s]: %s",
@@ -537,6 +590,7 @@ class ClaudeManager:
         while True:
             try:
                 await asyncio.sleep(60)
+                await self._flush_idle_captures()
                 now = time.time()
                 expired = [
                     ts
@@ -550,6 +604,57 @@ class ClaudeManager:
                 raise
             except Exception:
                 logger.exception("Error in session cleanup loop")
+
+    async def _flush_idle_captures(self) -> None:
+        """Capture the text of users idle for CAPTURE_IDLE_SECONDS in all sessions."""
+        now = time.time()
+        for user_id, queue in self._capture_queues.items():
+            # An item that isn't ready belongs to a turn still in flight.
+            if now - queue.last_active > CAPTURE_IDLE_SECONDS and all(i.ready for i in queue.items):
+                self._start_capture(user_id, queue)
+
+    async def finish_captures(self) -> None:
+        """Capture all pending text at shutdown and wait for it.
+
+        Runs before anything slow is stopped, and again from stop() for turns
+        that ended in between. Both waits share one time limit.
+        """
+        if self._capture_deadline is None:
+            self._capture_deadline = time.monotonic() + CAPTURE_SHUTDOWN_TIMEOUT_SECONDS
+        for user_id, queue in self._capture_queues.items():
+            self._start_capture(user_id, queue)
+        tasks = [q.task for q in self._capture_queues.values() if q.task and not q.task.done()]
+        if tasks:
+            await asyncio.wait(tasks, timeout=max(0, self._capture_deadline - time.monotonic()))
+
+    def _start_capture(self, user_id: str, queue: _CaptureQueue) -> None:
+        """Capture the user's ready text in the background, one batch at a time.
+
+        Parallel captures for a user couldn't see each other's new memories.
+        """
+        batch = [i for i in queue.items if i.ready]
+        if not batch or (queue.task and not queue.task.done()):
+            return
+        queue.items = [i for i in queue.items if not i.ready]
+        queue.task = asyncio.create_task(self._run_capture(user_id, queue, batch))
+
+    async def _run_capture(self, user_id: str, queue: _CaptureQueue, batch: list[_TypedText]) -> None:
+        unsaved = await auto_memory.capture(user_id, [i.text for i in batch])
+        if not unsaved:
+            return
+        # Facts left over from a partial failure aren't in the batch; they
+        # inherit its highest count.
+        attempts = {i.text: i.attempts for i in batch}
+        most = max(attempts.values())
+        retry = [_TypedText(t, ready=True, attempts=attempts.get(t, most) + 1) for t in unsaved]
+        kept = [i for i in retry if i.attempts < CAPTURE_MAX_ATTEMPTS]
+        if len(kept) < len(retry):
+            logger.warning(
+                "Dropped %d text(s) of user %s after %d failed memory captures",
+                len(retry) - len(kept), user_id, CAPTURE_MAX_ATTEMPTS,
+            )
+        queue.items[:0] = kept
+        queue.last_active = time.time()  # wait another idle period before retrying
 
     async def _remove_session(self, thread_ts: str, max_idle: float | None = None) -> None:
         """Evict a thread's session once its in-flight turn (if any) finishes.

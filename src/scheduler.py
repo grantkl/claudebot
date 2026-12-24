@@ -278,6 +278,7 @@ class TaskScheduler:
                 authorized=authorized,
                 superuser=superuser,
                 user_id=task.created_by,
+                auto_recall=bool(task.created_by) and "memory" in task.mcp_servers,
             )
             response = result.text
 

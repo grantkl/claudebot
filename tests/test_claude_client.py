@@ -1265,3 +1265,442 @@ class TestMcpServersStayConnected:
         assert options.mcp_servers == {"scheduler": "s", "sonos": "so"}
         assert options.env["ENABLE_TOOL_SEARCH"] == "true"
         client.toggle_mcp_server.assert_not_awaited()
+
+
+BLOCK = "[memories] SECRET-MEMORY"
+
+
+@pytest.fixture
+def memory():
+    """Patch recall/capture on the module claude_client uses."""
+    with patch("src.claude_client.auto_memory.recall", AsyncMock(return_value=BLOCK)) as recall, \
+            patch("src.claude_client.auto_memory.capture", AsyncMock(return_value=[])) as capture:
+        yield MagicMock(recall=recall, capture=capture)
+
+
+def _reply_client(text="ok"):
+    client = _FakeClaudeSDKClient()
+    client.set_responses([
+        _FakeAssistantMessage(content=[_FakeTextBlock(text=text)]), _FakeResultMessage(),
+    ])
+    return client
+
+
+def _failing_client():
+    client = _FakeClaudeSDKClient()
+    client.query = AsyncMock(side_effect=RuntimeError("disconnect"))
+    return client
+
+
+def _memory_manager():
+    manager = ClaudeManager(_make_config())
+    manager._mcp_servers = {"memory": MagicMock(), "stocks": MagicMock()}
+    return manager
+
+
+async def _send(manager, clients, text="hello", thread="t1", **kwargs):
+    kwargs.setdefault("mcp_server_names", {"memory", "stocks"})
+    kwargs.setdefault("user_id", "U1")
+    it = iter(clients)
+    with patch("src.claude_client.ClaudeSDKClient", side_effect=lambda **kw: next(it)):
+        return await manager.send_message(thread, text, **kwargs)
+
+
+async def _settle():
+    """Let background tasks run."""
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+def _captured(memory):
+    return [(c.args[0], c.args[1]) for c in memory.capture.await_args_list]
+
+
+def _queries(client):
+    return [c.args[0] for c in client.query.await_args_list]
+
+
+_MEMORY_UNAVAILABLE = pytest.mark.parametrize("registered,kwargs", [
+    (True, {"user_id": None}),
+    (True, {"mcp_server_names": {"stocks"}}),
+    (True, {"mcp_server_names": None}),
+    (False, {}),
+])
+
+
+class TestAutoRecall:
+    async def test_block_prepended_on_first_turn_only(self, memory):
+        manager, client = _memory_manager(), _reply_client()
+        await _send(manager, [client], "one", typed_text="one", auto_recall=True)
+        await _send(manager, [], "two", typed_text="two", auto_recall=True)
+        memory.recall.assert_awaited_once_with("U1", "one")
+        first, second = _queries(client)
+        assert first.startswith(BLOCK) and first.endswith("one")
+        assert second == "two"
+
+    async def test_searches_with_typed_text_not_attachments(self, memory):
+        await _send(_memory_manager(), [_reply_client()], "hi\n\n[file dump]",
+                    typed_text="hi", auto_recall=True)
+        memory.recall.assert_awaited_once_with("U1", "hi")
+
+    async def test_falls_back_to_text(self, memory):
+        await _send(_memory_manager(), [_reply_client()], "task prompt", auto_recall=True)
+        memory.recall.assert_awaited_once_with("U1", "task prompt")
+
+    async def test_off_by_default(self, memory):
+        client = _reply_client()
+        await _send(_memory_manager(), [client], typed_text="hello")
+        memory.recall.assert_not_awaited()
+        assert _queries(client) == ["hello"]
+
+    @_MEMORY_UNAVAILABLE
+    async def test_requires_user_and_available_memory(self, memory, registered, kwargs):
+        manager, client = _memory_manager(), _reply_client()
+        if not registered:
+            del manager._mcp_servers["memory"]
+        await _send(manager, [client], typed_text="hello", auto_recall=True, **kwargs)
+        memory.recall.assert_not_awaited()
+        assert _queries(client) == ["hello"]
+
+    async def test_no_memories_leaves_query_alone_and_is_not_repeated(self, memory):
+        memory.recall.return_value = None
+        manager, client = _memory_manager(), _reply_client()
+        await _send(manager, [client], "one", auto_recall=True)
+        await _send(manager, [], "two", auto_recall=True)
+        assert _queries(client) == ["one", "two"]
+        memory.recall.assert_awaited_once()
+
+    async def test_each_user_gets_their_own_recall_once(self, memory):
+        memory.recall.side_effect = lambda user_id, query: f"[memories of {user_id}]"
+        manager, client = _memory_manager(), _reply_client()
+        for user, text in [("U1", "a"), ("U2", "b"), ("U2", "c"), ("U1", "d")]:
+            await _send(manager, [client], text, user_id=user, auto_recall=True)
+        assert [c.args for c in memory.recall.await_args_list] == [("U1", "a"), ("U2", "b")]
+        a, b, c, d = _queries(client)
+        assert "memories of U1" in a and "memories of U2" not in a
+        assert "memories of U2" in b and "memories of U1" not in b
+        assert (c, d) == ("c", "d")
+
+    async def test_retry_recalls_again_without_duplicating(self, memory):
+        ok = _reply_client()
+        await _send(_memory_manager(), [_failing_client(), ok], typed_text="hello", auto_recall=True)
+        assert [c.args for c in memory.recall.await_args_list] == [("U1", "hello")] * 2
+        [query] = _queries(ok)
+        assert query.count(BLOCK) == 1
+
+    async def test_combined_with_thread_context(self, memory):
+        client = _reply_client()
+        await _send(_memory_manager(), [client], thread_context="CONTEXT", auto_recall=True)
+        [query] = _queries(client)
+        assert query.startswith(BLOCK)
+        assert "CONTEXT" in query and query.endswith("hello")
+
+    async def test_included_when_images_attached(self, memory):
+        client = _reply_client()
+        await _send(_memory_manager(), [client], images=[("image/png", b"x")], auto_recall=True)
+        [msg] = [m async for m in client.query.await_args.args[0]]
+        assert msg["message"]["content"][0]["text"].startswith(BLOCK)
+
+    async def test_contents_not_logged(self, memory, caplog):
+        client = _reply_client()
+        with caplog.at_level("DEBUG"):
+            await _send(_memory_manager(), [client], auto_recall=True)
+        assert "SECRET-MEMORY" in _queries(client)[0]
+        assert "SECRET-MEMORY" not in caplog.text
+        assert "hello" in caplog.text
+
+
+async def _go_idle(manager, seconds=601):
+    """Run the idle pass as if every user had been quiet for *seconds*."""
+    for queue in manager._capture_queues.values():
+        queue.last_active = time.time() - seconds
+    await manager._flush_idle_captures()
+    await _settle()
+
+
+class _GatedClient(_FakeClaudeSDKClient):
+    """Replies only once *release* is set."""
+
+    def __init__(self):
+        super().__init__()
+        self.release = asyncio.Event()
+
+    async def receive_response(self):
+        await self.release.wait()
+        yield _FakeResultMessage()
+
+
+class TestAutoCapture:
+    async def test_not_captured_until_idle(self, memory):
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], typed_text="hello")
+        await _go_idle(manager, 500)
+        memory.capture.assert_not_awaited()
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["hello"])]
+
+    async def test_captures_only_typed_text(self, memory):
+        manager = _memory_manager()
+        client = _reply_client("ASSISTANT OUTPUT")
+        await _send(manager, [client], "typed\n\nATTACHMENT", typed_text="typed",
+                    thread_context="CONTEXT", auto_recall=True)
+        await _send(manager, [], "second", typed_text="second")
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["typed", "second"])]
+
+    async def test_text_without_typed_text_is_not_captured(self, memory):
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], "task prompt", auto_recall=True)
+        await _send(manager, [], "typed", typed_text="typed")
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["typed"])]
+
+    @_MEMORY_UNAVAILABLE
+    async def test_requires_user_and_available_memory(self, memory, registered, kwargs):
+        manager = _memory_manager()
+        if not registered:
+            del manager._mcp_servers["memory"]
+        await _send(manager, [_reply_client()], typed_text="hidden", **kwargs)
+        # A turn that does qualify, so this can't pass just because nothing is captured.
+        manager._mcp_servers["memory"] = MagicMock()
+        await _send(manager, [], typed_text="kept", user_id="U9")
+        await _go_idle(manager)
+        assert _captured(memory) == [("U9", ["kept"])]
+
+    async def test_users_in_one_session_are_captured_separately(self, memory):
+        manager, client = _memory_manager(), _reply_client()
+        for user, text in [("U1", "a"), ("U2", "b"), ("U1", "c")]:
+            await _send(manager, [client], text, typed_text=text, user_id=user)
+        await _go_idle(manager)
+        assert sorted(_captured(memory)) == [("U1", ["a", "c"]), ("U2", ["b"])]
+
+    async def test_one_users_threads_are_captured_together(self, memory):
+        """So "forget that" in a second thread is seen with what it refers to."""
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], thread="t1", typed_text="I like tea")
+        await _send(manager, [_reply_client()], thread="t2", typed_text="forget the tea")
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["I like tea", "forget the tea"])]
+
+    async def test_typing_order_kept_when_turns_overlap(self, memory):
+        manager, slow = _memory_manager(), _GatedClient()
+        first = asyncio.create_task(_send(manager, [slow], thread="t1", typed_text="first"))
+        await _settle()
+        await _send(manager, [_reply_client()], thread="t2", typed_text="second")
+        # Not idle while a turn is still running, however old it is.
+        await _go_idle(manager)
+        memory.capture.assert_not_awaited()
+        slow.release.set()
+        await first
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["first", "second"])]
+
+    async def test_failed_turn_is_dropped_but_earlier_text_is_kept(self, memory):
+        manager, client = _memory_manager(), _reply_client()
+        await _send(manager, [client], "good", typed_text="good")
+        client.query = AsyncMock(side_effect=RuntimeError("disconnect"))
+        with pytest.raises(RuntimeError):
+            await _send(manager, [_failing_client()], "bad", typed_text="bad")
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["good"])]
+
+    async def test_retried_turn_is_captured_once(self, memory):
+        manager = _memory_manager()
+        await _send(manager, [_failing_client(), _reply_client()], typed_text="hello")
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["hello"])]
+
+    async def test_eviction_neither_flushes_nor_loses_text(self, memory):
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], typed_text="hello")
+        await manager.remove_session("t1")
+        await _settle()
+        memory.capture.assert_not_awaited()
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["hello"])]
+
+
+class TestIdleFlush:
+    def test_constants(self):
+        from src import claude_client
+        assert claude_client.CAPTURE_IDLE_SECONDS == 600
+        assert claude_client.CAPTURE_SHUTDOWN_TIMEOUT_SECONDS == 8
+        assert claude_client.CAPTURE_MAX_ATTEMPTS == 3
+
+    async def test_captured_once_and_session_kept(self, memory):
+        manager, client = _memory_manager(), _reply_client()
+        await _send(manager, [client], "a", typed_text="a")
+        entry = manager._sessions["t1"]
+        await _go_idle(manager)
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["a"])]
+        assert manager._sessions["t1"] is entry
+        client.disconnect.assert_not_awaited()
+
+        # Later text is captured on its own; "a" is not captured again.
+        await _send(manager, [], "b", typed_text="b")
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["a"]), ("U1", ["b"])]
+
+    async def test_activity_in_another_session_delays_the_flush(self, memory):
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], thread="t1", typed_text="a")
+        manager._capture_queues["U1"].last_active = time.time() - 601
+        await _send(manager, [_reply_client()], thread="t2", typed_text="b")
+        await manager._flush_idle_captures()
+        await _settle()
+        memory.capture.assert_not_awaited()
+
+    async def test_cleanup_loop_runs_idle_pass(self, memory):
+        manager = _memory_manager()
+        manager._flush_idle_captures = AsyncMock()
+        with patch("src.claude_client.asyncio.sleep",
+                   AsyncMock(side_effect=[None, asyncio.CancelledError()])):
+            with pytest.raises(asyncio.CancelledError):
+                await manager._cleanup_loop()
+        manager._flush_idle_captures.assert_awaited_once()
+
+    async def test_slow_capture_blocks_no_turn_and_runs_alone(self, memory):
+        release = asyncio.Event()
+
+        async def _slow(user_id, messages):
+            if user_id == "U1":
+                await release.wait()
+            return []
+
+        memory.capture.side_effect = _slow
+        manager, client = _memory_manager(), _reply_client()
+        await _send(manager, [client], "a", typed_text="a")
+        await asyncio.wait_for(_go_idle(manager), 1)
+        assert memory.capture.call_count == 1
+        result = await asyncio.wait_for(_send(manager, [], "b", typed_text="b"), 1)
+        assert result.text == "ok"
+        await _send(manager, [], "c", typed_text="c", user_id="U2")
+        # U1's second batch waits for the first; U2 is not held up.
+        await _go_idle(manager)
+        assert _calls(memory) == [("U1", ["a"]), ("U2", ["c"])]
+        release.set()
+        await _settle()
+        await _go_idle(manager)
+        assert _calls(memory) == [("U1", ["a"]), ("U2", ["c"]), ("U1", ["b"])]
+
+
+def _calls(memory):
+    """Like _captured, but includes captures still running."""
+    return [c.args for c in memory.capture.call_args_list]
+
+
+class TestCaptureRetry:
+    async def test_failed_text_goes_back_to_the_front(self, memory):
+        manager, client = _memory_manager(), _reply_client()
+        release = asyncio.Event()
+
+        async def _fail(user_id, messages):
+            await release.wait()
+            return messages
+
+        memory.capture.side_effect = _fail
+        await _send(manager, [client], "a", typed_text="a")
+        await _go_idle(manager)
+        await _send(manager, [], "b", typed_text="b")
+        release.set()
+        await _settle()
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["a"]), ("U1", ["a", "b"])]
+
+    async def test_dropped_after_three_attempts_without_logging_text(self, memory, caplog):
+        manager = _memory_manager()
+        memory.capture.side_effect = lambda user_id, messages: messages
+        await _send(manager, [_reply_client()], typed_text="SECRET-TYPED")
+        caplog.clear()
+        for _ in range(5):
+            await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["SECRET-TYPED"])] * 3
+        assert [r for r in caplog.records if r.levelname == "WARNING"]
+        assert "SECRET-TYPED" not in caplog.text
+
+    async def test_later_text_gets_its_own_three_attempts(self, memory):
+        manager, client = _memory_manager(), _reply_client()
+        memory.capture.side_effect = lambda user_id, messages: messages
+        await _send(manager, [client], "a", typed_text="a")
+        await _go_idle(manager)
+        await _go_idle(manager)
+        await _send(manager, [], "b", typed_text="b")
+        for _ in range(5):
+            await _go_idle(manager)
+        assert [m for _, m in _captured(memory)] == [["a"], ["a"], ["a", "b"], ["b"], ["b"]]
+
+    async def test_unsaved_fact_from_partial_failure_is_also_bounded(self, memory):
+        manager = _memory_manager()
+        memory.capture.side_effect = lambda user_id, messages: ["Lives in Reno"]
+        await _send(manager, [_reply_client()], typed_text="long message")
+        for _ in range(5):
+            await _go_idle(manager)
+        assert [m for _, m in _captured(memory)] == [["long message"], ["Lives in Reno"], ["Lives in Reno"]]
+
+    async def test_retry_waits_for_another_idle_period(self, memory):
+        manager = _memory_manager()
+        memory.capture.side_effect = lambda user_id, messages: messages
+        await _send(manager, [_reply_client()], typed_text="a")
+        await _go_idle(manager)
+        await manager._flush_idle_captures()
+        await _settle()
+        assert memory.capture.call_count == 1
+
+
+class TestFinishCaptures:
+    async def test_waits_for_every_users_capture(self, memory):
+        done = []
+
+        async def _slow(user_id, messages):
+            await asyncio.sleep(0.02)
+            done.append(user_id)
+            return []
+
+        memory.capture.side_effect = _slow
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], thread="t1", typed_text="a")
+        await _go_idle(manager)  # already running in the background
+        await _send(manager, [_reply_client()], thread="t2", typed_text="b", user_id="U2")
+        await manager.finish_captures()
+        assert sorted(done) == ["U1", "U2"]
+
+    async def test_stop_does_not_capture_twice(self, memory):
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], typed_text="a")
+        await manager.finish_captures()
+        await manager.stop()
+        assert _captured(memory) == [("U1", ["a"])]
+
+    async def test_stop_captures_turns_that_finished_meanwhile(self, memory):
+        manager, slow = _memory_manager(), _GatedClient()
+        turn = asyncio.create_task(_send(manager, [slow], typed_text="late"))
+        await _settle()
+        await manager.finish_captures()
+        memory.capture.assert_not_called()
+        slow.release.set()
+        await turn
+        await manager.stop()
+        assert _captured(memory) == [("U1", ["late"])]
+
+    async def test_wait_is_bounded_across_both_calls(self, memory):
+        async def _hang(user_id, messages):
+            await asyncio.Event().wait()
+
+        memory.capture.side_effect = _hang
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], typed_text="a")
+        with patch("src.claude_client.CAPTURE_SHUTDOWN_TIMEOUT_SECONDS", 0.1):
+            started = time.monotonic()
+            await asyncio.wait_for(manager.finish_captures(), 2)
+            await asyncio.wait_for(manager.stop(), 2)
+        assert 0.09 <= time.monotonic() - started < 0.18
+        memory.capture.assert_called_once()
+
+    async def test_failed_capture_does_not_break_stop(self, memory):
+        memory.capture.side_effect = RuntimeError("boom")
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], typed_text="a")
+        await manager.stop()
+        memory.capture.assert_called_once()
+        assert manager._sessions == {}

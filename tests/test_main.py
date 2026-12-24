@@ -1,4 +1,4 @@
-"""Tests for src.main startup."""
+"""Tests for src.main startup and shutdown."""
 
 import json
 import sys
@@ -42,3 +42,27 @@ async def test_startup_prunes_activity_log(activity_log_path, scheduler_enabled)
     content = activity_log_path.read_text()
     assert "old" not in content
     assert "recent" in content
+
+
+async def test_captures_finish_before_anything_slow_is_stopped():
+    """Stopping the scheduler waits for running tasks, which can use up the grace period."""
+    from src import main
+
+    calls = MagicMock()
+    manager, scheduler, webhook, handler = (AsyncMock() for _ in range(4))
+    calls.attach_mock(manager.finish_captures, "captures")
+    calls.attach_mock(webhook.cleanup, "webhook")
+    calls.attach_mock(scheduler.stop, "scheduler")
+    calls.attach_mock(manager.stop, "manager")
+    calls.attach_mock(handler.close_async, "handler")
+    await main._shutdown(manager, scheduler, webhook, handler)
+    assert [c[0] for c in calls.mock_calls] == ["captures", "webhook", "scheduler", "manager", "handler"]
+
+
+async def test_scheduler_and_webhook_are_optional():
+    from src import main
+
+    manager, handler = AsyncMock(), AsyncMock()
+    await main._shutdown(manager, None, None, handler)
+    manager.stop.assert_awaited_once()
+    handler.close_async.assert_awaited_once()

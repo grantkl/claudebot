@@ -91,6 +91,9 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
         if not cleaned_text:
             return
 
+        # What the user typed, before attachment contents are appended below.
+        typed_text = cleaned_text
+
         thread_ts = event.get("thread_ts") or event["ts"]
 
         superuser = is_superuser(event["user"], config.superuser_ids)
@@ -218,6 +221,9 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
                 superuser=superuser,
                 user_id=user_id,
                 user_name=user_names.get(user_id),
+                typed_text=typed_text,
+                # Memories are private: never recall them into a shared channel.
+                auto_recall=event.get("channel_type") == "im",
             )
             response = result.text
 

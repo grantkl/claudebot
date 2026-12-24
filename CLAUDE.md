@@ -65,6 +65,16 @@ Claude sessions are keyed by Slack `thread_ts`, not by user. The same thread sha
 
 Tools that act for a user read `current_user_id()` (claude_client.py), which reports the user of the session's in-flight turn. Don't read the `_current_user_id` contextvar directly from tools: SDK tool handlers run in a task spawned at `connect()`, so they inherit the context of the session's first message.
 
+### Automatic Memory Recall and Capture
+
+`src/auto_memory.py` runs around `send_message` for users whose tier has the `memory` server (when `MEMORY_MCP_URL` is set). Both directions are scoped to the user's own tag and fail open: a memory outage never blocks a reply.
+
+- **Recall:** once per user per session, up to 5 relevant memories are prepended to the message as background data. Slack recalls only in DMs, never in channels, so private memories can't surface in front of others. Scheduled tasks recall only if they have an owner and list `memory`. Recalled contents are never logged.
+- **Capture:** only text the user typed in Slack (DMs and channels) is considered, never attachments, thread history, bot replies, scheduled prompts or webhooks. Text from successful turns goes into one queue per user on `ClaudeManager`, in typing order, and outlives session eviction. It is processed in the background once the user has been idle for 10 minutes across all threads, one capture per user at a time. A tool-less Haiku call (120s limit) picks out lasting facts about the user, usually none, and skips anything they asked to forget. It sees their auto-captured memories plus a search for related ones as read-only context.
+- **Failures and shutdown:** `capture()` returns whatever it couldn't save (all messages, or only the unsaved facts after a partial failure). That goes back to the front of the queue for up to 3 attempts in total, then is dropped with a warning. Shutdown runs pending captures first and waits up to 8 seconds. Memory contents and typed text are never logged by this code path.
+- **Deletion rule:** captured memories are tagged `auto-captured`; `memory_store` strips that tag from explicit saves. Capture may delete only memories with that tag, and only when it stored a replacement and every extracted item was saved. Memories saved explicitly are never touched: a correction is stored alongside, and the recall block says the newer one wins.
+- **`(user U…)` suffix:** the memory service deduplicates by content across all users, so captured content ends with the user's ID. Recall and extraction strip it.
+
 ### Docker Auth Proxy
 
 In Docker, an nginx sidecar (`auth-proxy`) injects real credentials into outbound Anthropic API calls. The bot container only sees a dummy token and routes requests through `http://auth-proxy:8080`. Real tokens stay in `.env` on the host, never reaching the bot container.

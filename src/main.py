@@ -13,6 +13,18 @@ from .rate_limiter import RateLimiter
 from .slack_app import create_app
 
 
+async def _shutdown(manager, scheduler, webhook_runner, handler) -> None:
+    # First: the steps below wait for running tasks, which can use up the
+    # container's stop grace period.
+    await manager.finish_captures()
+    if webhook_runner is not None:
+        await webhook_runner.cleanup()
+    if scheduler is not None:
+        await scheduler.stop()
+    await manager.stop()
+    await handler.close_async()
+
+
 async def main() -> None:
     config = load_config()
 
@@ -65,12 +77,7 @@ async def main() -> None:
 
     async def shutdown() -> None:
         logger.info("Shutting down...")
-        if webhook_runner is not None:
-            await webhook_runner.cleanup()
-        if scheduler is not None:
-            await scheduler.stop()
-        await manager.stop()
-        await handler.close_async()
+        await _shutdown(manager, scheduler, webhook_runner, handler)
         loop.stop()
 
     for sig in (signal.SIGINT, signal.SIGTERM):

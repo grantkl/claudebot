@@ -85,6 +85,15 @@ def _make_say(placeholder_ts="P001", channel="C001"):
     return AsyncMock(return_value={"ts": placeholder_ts, "channel": channel})
 
 
+def _assert_sent_once(send_message, *args, **kwargs):
+    """Assert the one send_message call, ignoring the auto-memory params
+    (typed_text, auto_recall), which TestAutoMemoryParams covers."""
+    send_message.assert_called_once()
+    call = send_message.call_args
+    sent = {k: v for k, v in call.kwargs.items() if k not in ("typed_text", "auto_recall")}
+    assert (call.args, sent) == (args, kwargs)
+
+
 def _make_event(**overrides):
     base = {
         "user": "U001",
@@ -151,7 +160,8 @@ class TestSlackApp:
         say.assert_called_once_with(text="_…_", thread_ts=event["ts"])
 
         # Claude called with stripped text and sonnet model for authorized user
-        claude_manager.send_message.assert_called_once_with(
+        _assert_sent_once(
+            claude_manager.send_message,
             event["ts"], "hello", thread_context=None,
             model="sonnet", mcp_server_names={"sonos", "homekit", "flights", "flight_watch", "google_flights", "scheduler", "stocks", "web_search", "shopping_list", "memory"}, images=None,
             disallowed_tools=_NON_SUPERUSER_DISALLOWED, authorized=True, superuser=False,
@@ -227,7 +237,8 @@ class TestSlackApp:
         handler = app._handlers["app_mention"]
         await handler(event=event, say=say, client=client)
 
-        claude_manager.send_message.assert_called_once_with(
+        _assert_sent_once(
+            claude_manager.send_message,
             event["ts"], "hello", thread_context=None,
             model="sonnet", mcp_server_names={"sonos", "homekit", "flights", "flight_watch", "google_flights", "scheduler", "stocks", "web_search", "shopping_list", "memory"}, images=None,
             disallowed_tools=_NON_SUPERUSER_DISALLOWED, authorized=True, superuser=False,
@@ -254,7 +265,8 @@ class TestSlackApp:
         await handler(event=event, say=say, client=client)
 
         rate_limiter.check_and_record.assert_called_once_with("U001")
-        claude_manager.send_message.assert_called_once_with(
+        _assert_sent_once(
+            claude_manager.send_message,
             event["ts"], "hello", thread_context=None,
             model="haiku", mcp_server_names={"stocks", "web_search"}, images=None,
             disallowed_tools=_NON_SUPERUSER_DISALLOWED,
@@ -377,7 +389,8 @@ class TestSlackApp:
         await handler(event=event, say=say, client=client)
 
         client.conversations_replies.assert_not_called()
-        claude_manager.send_message.assert_called_once_with(
+        _assert_sent_once(
+            claude_manager.send_message,
             "parent_ts", "follow up", thread_context=None,
             model="sonnet", mcp_server_names={"sonos", "homekit", "flights", "flight_watch", "google_flights", "scheduler", "stocks", "web_search", "shopping_list", "memory"}, images=None,
             disallowed_tools=_NON_SUPERUSER_DISALLOWED, authorized=True, superuser=False,
@@ -695,7 +708,8 @@ class TestSlackApp:
         handler = app._handlers["app_mention"]
         await handler(event=event, say=say, client=client)
 
-        claude_manager.send_message.assert_called_once_with(
+        _assert_sent_once(
+            claude_manager.send_message,
             event["ts"], "hello", thread_context=None,
             model="haiku", mcp_server_names={"stocks", "web_search"}, images=None,
             disallowed_tools=_NON_SUPERUSER_DISALLOWED,
@@ -721,7 +735,8 @@ class TestSlackApp:
         handler = app._handlers["app_mention"]
         await handler(event=event, say=say, client=client)
 
-        claude_manager.send_message.assert_called_once_with(
+        _assert_sent_once(
+            claude_manager.send_message,
             event["ts"], "hello", thread_context=None,
             model="sonnet", mcp_server_names={"sonos", "homekit", "flights", "flight_watch", "google_flights", "scheduler", "stocks", "web_search", "shopping_list", "memory"}, images=None,
             disallowed_tools=_NON_SUPERUSER_DISALLOWED, authorized=True, superuser=False,
@@ -750,7 +765,8 @@ class TestSlackApp:
 
         # Tier-mismatch eviction now happens inside send_message under the session lock.
         claude_manager.remove_session.assert_not_called()
-        claude_manager.send_message.assert_called_once_with(
+        _assert_sent_once(
+            claude_manager.send_message,
             event["ts"], "hello", thread_context=None,
             model="haiku", mcp_server_names={"stocks", "web_search"}, images=None,
             disallowed_tools=_NON_SUPERUSER_DISALLOWED,
@@ -803,7 +819,8 @@ class TestSlackApp:
         handler = app._handlers["app_mention"]
         await handler(event=event, say=say, client=client)
 
-        claude_manager.send_message.assert_called_once_with(
+        _assert_sent_once(
+            claude_manager.send_message,
             event["ts"], "hello", thread_context=None,
             model="opus", mcp_server_names={"sonos", "homekit", "gmail", "scheduler", "flights", "flight_watch", "google_flights", "seats_aero", "fb_marketplace", "stocks", "web_search", "shopping_list", "calendar", "memory"}, images=None,
             disallowed_tools=None, authorized=True, superuser=True,
@@ -829,7 +846,8 @@ class TestSlackApp:
         handler = app._handlers["app_mention"]
         await handler(event=event, say=say, client=client)
 
-        claude_manager.send_message.assert_called_once_with(
+        _assert_sent_once(
+            claude_manager.send_message,
             event["ts"], "hello", thread_context=None,
             model="sonnet", mcp_server_names={"sonos", "homekit", "flights", "flight_watch", "google_flights", "scheduler", "stocks", "web_search", "shopping_list", "memory"}, images=None,
             disallowed_tools=_NON_SUPERUSER_DISALLOWED, authorized=True, superuser=False,
@@ -859,7 +877,8 @@ class TestSlackApp:
 
         # Tier-mismatch eviction now happens inside send_message under the session lock.
         claude_manager.remove_session.assert_not_called()
-        claude_manager.send_message.assert_called_once_with(
+        _assert_sent_once(
+            claude_manager.send_message,
             event["ts"], "hello", thread_context=None,
             model="sonnet", mcp_server_names={"sonos", "homekit", "flights", "flight_watch", "google_flights", "scheduler", "stocks", "web_search", "shopping_list", "memory"}, images=None,
             disallowed_tools=_NON_SUPERUSER_DISALLOWED, authorized=True, superuser=False,
@@ -1045,6 +1064,75 @@ class TestImagePathUpload:
         uploads = [c for c in client.files_upload_v2.call_args_list if "file" in c.kwargs]
         assert len(uploads) == 1
         assert uploads[0].kwargs["filename"] == "secret.png"
+
+
+class TestAutoMemoryParams:
+    """What _handle_message tells send_message about recall and capture."""
+
+    async def _handle(self, handler="message", file_response=None, **event):
+        claude_manager = AsyncMock()
+        claude_manager.send_message = AsyncMock(return_value=_mock_result("ok"))
+        claude_manager.has_session = MagicMock(return_value=False)
+        client = _make_client()
+        client.conversations_replies = AsyncMock(return_value={"messages": [
+            {"user": "U777", "text": "EARLIER MESSAGE", "ts": "1"},
+            {"user": "U001", "text": "latest", "ts": "2"},
+        ]})
+        http_client = AsyncMock()
+        http_client.get = AsyncMock(return_value=file_response)
+        http_client.__aenter__ = AsyncMock(return_value=http_client)
+        http_client.__aexit__ = AsyncMock(return_value=False)
+        config = _make_config()
+        config.auto_reply_channel_ids = {"C001"}
+        with patch("src.slack_app.AsyncApp", _FakeAsyncApp), \
+                patch("src.slack_app.httpx.AsyncClient", return_value=http_client):
+            app = create_app(config, claude_manager, _make_rate_limiter())
+            if handler == "message" and event.get("channel_type") != "im":
+                claude_manager.has_session.return_value = True
+            await app._handlers[handler](
+                event=_make_event(**event), say=_make_say(), client=client,
+            )
+        return claude_manager.send_message.call_args
+
+    @pytest.mark.asyncio
+    async def test_dm_enables_recall(self):
+        call = await self._handle(channel_type="im", text="hello")
+        assert call.kwargs.get("auto_recall") is True
+        assert call.kwargs.get("typed_text") == "hello"
+
+    @pytest.mark.asyncio
+    async def test_channel_mention_captures_without_recall(self):
+        call = await self._handle("app_mention", text="<@B001> hello")
+        assert call.kwargs.get("typed_text") == "hello"
+        assert not call.kwargs.get("auto_recall")
+
+    @pytest.mark.asyncio
+    async def test_channel_thread_auto_reply_captures_without_recall(self):
+        call = await self._handle(channel_type="channel", text="hello", thread_ts="1")
+        assert call.kwargs.get("typed_text") == "hello"
+        assert not call.kwargs.get("auto_recall")
+
+    @pytest.mark.asyncio
+    async def test_thread_context_not_in_typed_text(self):
+        call = await self._handle(channel_type="im", text="hello", thread_ts="1")
+        assert "EARLIER MESSAGE" in call.kwargs["thread_context"]
+        assert call.kwargs.get("typed_text") == "hello"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mimetype,status", [
+        ("text/plain", 200),       # contents appended
+        ("application/pdf", 500),  # failed-download note appended
+        ("image/png", 500),        # failed-download note appended
+        ("application/zip", 200),  # binary-file note appended
+    ])
+    async def test_attachments_not_in_typed_text(self, mimetype, status):
+        response = MagicMock(text="FILE CONTENTS", content=b"x", status_code=status)
+        call = await self._handle(
+            channel_type="im", text="check this", file_response=response,
+            files=[{"name": "f.bin", "mimetype": mimetype, "url_private": "https://files.example/f"}],
+        )
+        assert "f.bin" in call.args[1]
+        assert call.kwargs.get("typed_text") == "check this"
 
 
 class TestActivityRecording:
