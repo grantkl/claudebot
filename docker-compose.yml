@@ -25,7 +25,11 @@ services:
       - "8765"
 
   claudebot:
-    build: .
+    build:
+      context: .
+      args:
+        # Set by scripts/deploy.sh; see Dockerfile.
+        CLAUDE_AGENT_SDK_LATEST: ${CLAUDE_AGENT_SDK_LATEST:-}
     env_file: .env
     restart: unless-stopped
     depends_on:

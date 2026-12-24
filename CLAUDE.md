@@ -120,7 +120,7 @@ When `WEBHOOK_ENABLED=true`, an optional HTTP webhook server starts on `WEBHOOK_
 
 ### Deploy Flow
 
-When a user asks the bot to deploy, `trigger_deploy` writes `data/deploy.trigger` (with the calling user's Slack id) and returns immediately ("Deploy queued"). The deploy-watcher launchd daemon runs `scripts/deploy.sh`, which rebuilds the container and POSTs the result to the bot's `POST /webhook/deploy-result` endpoint. The webhook handler DMs the originating user the verbatim result — direct DM, not routed through Claude, so the bot can't fabricate a result.
+When a user asks the bot to deploy, `trigger_deploy` writes `data/deploy.trigger` (with the calling user's Slack id) and returns immediately ("Deploy queued"). The deploy-watcher launchd daemon runs `scripts/deploy.sh`, which rebuilds the container and POSTs the result to the bot's `POST /webhook/deploy-result` endpoint. The webhook handler DMs the originating user the verbatim result — direct DM, not routed through Claude, so the bot can't fabricate a result. `deploy.sh` also passes the newest `claude-agent-sdk` version as a build arg, so dependencies reinstall whenever a new SDK has been released.
 
 ## Git Workflow
 
