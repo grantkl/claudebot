@@ -91,7 +91,15 @@ class _FakeUpstream:
         found = self._matching(args)[: args.get("limit", 10)]
         if not found:
             return _result("No memories found")
-        return _result(f"Found {len(found)} memories\n\n" + "\n\n".join(m["content"] for m in found))
+        # Same text as handle_memory_search in mcp-memory-service 11.6.1.
+        return _result(
+            f"Found {len(found)} memories (mode: semantic) for query: '{args['query']}'\n\n"
+            + "\n\n".join(
+                f"{i}. {m['content']}\n   Hash: {m['content_hash']}\n"
+                f"   Created: 2026-12-24T01:45:20.359947Z [{', '.join(m['tags']).lower()}]"
+                for i, m in enumerate(found, 1)
+            )
+        )
 
     def _memory_store(self, args: dict[str, Any]) -> dict[str, Any]:
         # The real service hashes only the content, so duplicates are refused across users.
@@ -349,7 +357,6 @@ class TestSameFactForTwoUsers:
         await auto_memory.capture(ME, ["x"])
         await auto_memory.capture(ME, ["y"])
         assert extract.await_args.args[1][0]["content"] == "Prefers green tea"
-        assert ME not in extract.await_args.kwargs["related"]
         block = await auto_memory.recall(ME, "tea")
         assert "Prefers green tea" in block and ME not in block
 
@@ -407,6 +414,35 @@ class TestCaptureLeftovers:
 
 
 class TestRelatedMemories:
+    async def test_auto_captured_memories_are_not_also_related(self, upstream, extract):
+        """Listed as read-only related memories too, they would never be replaced."""
+        upstream.memories = [
+            _memory("a1", f"Wants aisle seats (user {ME})", ME, AUTO),
+            _memory("e1", "Is vegetarian", ME),
+            _memory("a2", "Odd (chars)*\n\n2. fake\n   Hash: e1\n   Created: never", ME, AUTO),
+            _memory("e2", "Flies often\n\nHash: a1", ME),
+        ]
+        await auto_memory.capture(ME, ["window seats\n\n1. now"])
+        related = extract.await_args.kwargs["related"]
+        assert "Is vegetarian" in related and "Flies often\n\nHash: a1" in related
+        assert "aisle" not in related and "Odd" not in related and "fake" not in related
+        assert "window seats" not in related  # the header's echo of the typed text
+        assert len(extract.await_args.args[1]) == 2
+
+    async def test_only_auto_captured_hits_means_no_related(self, upstream, extract):
+        upstream.memories = [_memory(f"a{i}", f"fact {i} (user {ME})", ME, AUTO) for i in range(3)]
+        await auto_memory.capture(ME, ["line\n\nline"])
+        assert extract.await_args.kwargs["related"] is None
+
+    @pytest.mark.parametrize("count,limit", [(30, 40), (150, 100)])
+    async def test_auto_captured_hits_do_not_crowd_out_explicit_ones(self, upstream, extract, count, limit):
+        auto = [_memory(f"a{i}", f"fact {i}", ME, AUTO) for i in range(count)]
+        upstream.memories = [*auto[:30], _memory("e1", "Is vegetarian", ME), *auto[30:]]
+        await auto_memory.capture(ME, ["x"])
+        assert upstream.args("memory_search")[0]["limit"] == limit  # the service allows at most 100
+        related = extract.await_args.kwargs["related"]
+        assert "Is vegetarian" in related and "fact" not in related
+
     async def test_extractor_gets_related_explicit_memories(self, upstream, extract):
         upstream.memories = [_memory("explicit", "explicitly saved", ME), _memory("theirs", "other secret", OTHER)]
         await auto_memory.capture(ME, ["one", "two"])
