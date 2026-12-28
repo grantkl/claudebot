@@ -125,6 +125,7 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
 
         # Thread history hydration for cold sessions in existing threads
         thread_context: str | None = None
+        previous_reply: str | None = None
         if not claude_manager.has_session(thread_ts) and "thread_ts" in event:
             result = await client.conversations_replies(
                 channel=event["channel"], ts=thread_ts
@@ -139,6 +140,15 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
                 thread_context = format_thread_context(
                     context_messages, str(bot_info["id"])
                 )
+            # What the user is answering, for memory capture. Only in DMs: in a
+            # channel the bot's last message may have been for someone else.
+            if event.get("channel_type") == "im":
+                parts: list[str] = []
+                for message in reversed(context_messages):
+                    if message.get("user") != bot_info["id"]:
+                        break
+                    parts.append(message.get("text", ""))
+                previous_reply = "\n".join(reversed(parts)) or None
 
         # File attachment reading
         TEXT_MIMETYPES = {
@@ -224,6 +234,7 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
                 typed_text=typed_text,
                 # Memories are private: never recall them into a shared channel.
                 auto_recall=event.get("channel_type") == "im",
+                previous_reply=previous_reply,
             )
             response = result.text
 
