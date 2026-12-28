@@ -1563,7 +1563,7 @@ class TestIdleFlush:
     async def test_slow_capture_blocks_no_turn_and_runs_alone(self, memory):
         release = asyncio.Event()
 
-        async def _slow(user_id, messages):
+        async def _slow(user_id, messages, **_):
             if user_id == "U1":
                 await release.wait()
             return []
@@ -1595,7 +1595,7 @@ class TestCaptureRetry:
         manager, client = _memory_manager(), _reply_client()
         release = asyncio.Event()
 
-        async def _fail(user_id, messages):
+        async def _fail(user_id, messages, **_):
             await release.wait()
             return messages
 
@@ -1610,7 +1610,7 @@ class TestCaptureRetry:
 
     async def test_dropped_after_three_attempts_without_logging_text(self, memory, caplog):
         manager = _memory_manager()
-        memory.capture.side_effect = lambda user_id, messages: messages
+        memory.capture.side_effect = lambda user_id, messages, **_: messages
         await _send(manager, [_reply_client()], typed_text="SECRET-TYPED")
         caplog.clear()
         for _ in range(5):
@@ -1621,7 +1621,7 @@ class TestCaptureRetry:
 
     async def test_later_text_gets_its_own_three_attempts(self, memory):
         manager, client = _memory_manager(), _reply_client()
-        memory.capture.side_effect = lambda user_id, messages: messages
+        memory.capture.side_effect = lambda user_id, messages, **_: messages
         await _send(manager, [client], "a", typed_text="a")
         await _go_idle(manager)
         await _go_idle(manager)
@@ -1632,7 +1632,7 @@ class TestCaptureRetry:
 
     async def test_unsaved_fact_from_partial_failure_is_also_bounded(self, memory):
         manager = _memory_manager()
-        memory.capture.side_effect = lambda user_id, messages: ["Lives in Reno"]
+        memory.capture.side_effect = lambda user_id, messages, **_: ["Lives in Reno"]
         await _send(manager, [_reply_client()], typed_text="long message")
         for _ in range(5):
             await _go_idle(manager)
@@ -1640,7 +1640,7 @@ class TestCaptureRetry:
 
     async def test_retry_waits_for_another_idle_period(self, memory):
         manager = _memory_manager()
-        memory.capture.side_effect = lambda user_id, messages: messages
+        memory.capture.side_effect = lambda user_id, messages, **_: messages
         await _send(manager, [_reply_client()], typed_text="a")
         await _go_idle(manager)
         await manager._flush_idle_captures()
@@ -1648,11 +1648,57 @@ class TestCaptureRetry:
         assert memory.capture.call_count == 1
 
 
+def _replies(memory):
+    return [c.kwargs["replies"] for c in memory.capture.await_args_list]
+
+
+class TestCaptureReplyContext:
+    """Capture is told which bot reply each message answers."""
+
+    async def test_reply_comes_from_the_session(self, memory):
+        manager = _memory_manager()
+        await _send(manager, [_reply_client("Weekly, OK?")], "a", typed_text="a")
+        await _send(manager, [], "yes", typed_text="yes")
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["a", "yes"])]
+        assert _replies(memory) == [[None, "Weekly, OK?"]]
+
+    async def test_cold_session_uses_the_callers_reply(self, memory):
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], "yes", typed_text="yes", previous_reply="From Slack")
+        await _go_idle(manager)
+        assert _replies(memory) == [["From Slack"]]
+
+    async def test_reply_to_another_user_is_never_used(self, memory):
+        manager = _memory_manager()
+        await _send(manager, [_reply_client("PRIVATE TO U1")], "a", typed_text="a")
+        await _send(manager, [], "yes", typed_text="yes", user_id="U2")
+        await _go_idle(manager)
+        assert _captured(memory) == [("U1", ["a"]), ("U2", ["yes"])]
+        assert _replies(memory) == [[None], [None]]
+
+    async def test_failed_capture_is_retried_with_its_reply(self, memory):
+        manager = _memory_manager()
+        memory.capture.side_effect = lambda user_id, messages, **_: messages
+        await _send(manager, [_reply_client()], "yes", typed_text="yes", previous_reply="OK?")
+        await _go_idle(manager)
+        await _go_idle(manager)
+        assert _replies(memory) == [["OK?"], ["OK?"]]
+
+    async def test_leftover_fact_is_retried_without_a_reply(self, memory):
+        manager = _memory_manager()
+        memory.capture.side_effect = lambda user_id, messages, **_: ["Lives in Reno"]
+        await _send(manager, [_reply_client()], "yes", typed_text="yes", previous_reply="OK?")
+        await _go_idle(manager)
+        await _go_idle(manager)
+        assert _replies(memory) == [["OK?"], [None]]
+
+
 class TestFinishCaptures:
     async def test_waits_for_every_users_capture(self, memory):
         done = []
 
-        async def _slow(user_id, messages):
+        async def _slow(user_id, messages, **_):
             await asyncio.sleep(0.02)
             done.append(user_id)
             return []
@@ -1684,7 +1730,7 @@ class TestFinishCaptures:
         assert _captured(memory) == [("U1", ["late"])]
 
     async def test_wait_is_bounded_across_both_calls(self, memory):
-        async def _hang(user_id, messages):
+        async def _hang(user_id, messages, **_):
             await asyncio.Event().wait()
 
         memory.capture.side_effect = _hang

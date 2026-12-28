@@ -37,6 +37,9 @@ _RECALL_LIMIT = 5
 _RELATED_LIMIT = 10
 _SEARCH_MAX_LIMIT = 100  # the service rejects more
 _LIST_PAGE_SIZE = 100
+# Longest part of an assistant reply shown to the extractor. The end is kept:
+# that is where a proposal asks for the user's OK.
+_REPLY_MAX_CHARS = 4000
 
 # Marks memories saved by capture(); only these may be replaced (deleted) by it.
 # memory_store strips it, so explicitly saved memories never carry it.
@@ -47,6 +50,14 @@ You maintain an assistant's long-term memory about one user. You are given, as \
 JSON, messages the user typed (oldest first), "existing_memories" already saved \
 automatically about them, and "related_memories", which may include ones they \
 saved themselves. Decide what, if anything, is worth remembering.
+
+Some messages come as {{"assistant_said_before": ..., "user_typed": ...}}. The \
+assistant's text is there only so you can tell what a short answer such as \
+"yes" or "the second one" refers to. It is not a source of facts: save \
+something from it only if the user's own words clearly accept, choose or \
+confirm it, and only the part they accepted. If it is unclear what they \
+agreed to, save nothing. Agreeing to a one-off action is not a lasting fact; \
+agreeing to how things should be done from now on is a decision.
 
 Save only lasting facts the user states about themselves: preferences, \
 decisions, people in their life, and commitments. Write each as one short, \
@@ -180,15 +191,22 @@ async def _list_auto_captured(user_id: str) -> list[dict[str, Any]]:
 
 async def _extract(
     messages: list[str], existing: list[dict[str, Any]], related: str | None = None,
+    replies: list[str | None] | None = None,
 ) -> str:
-    """Ask Haiku which facts to store and which existing memories they replace."""
+    """Ask Haiku which facts to store and which existing memories they replace.
+
+    *replies*, if given, holds for each message the assistant reply it answers.
+    """
     today = datetime.now(ZoneInfo("US/Pacific")).strftime("%A, %Y-%m-%d")
     prompt = json.dumps({
         "existing_memories": [
             {"content_hash": m["content_hash"], "content": m["content"]} for m in existing
         ],
         "related_memories": related,
-        "messages": messages,
+        "messages": [
+            {"assistant_said_before": reply[-_REPLY_MAX_CHARS:], "user_typed": message} if reply else message
+            for message, reply in zip(messages, replies or [None] * len(messages), strict=True)
+        ],
     }, ensure_ascii=False, indent=2)
     options = ClaudeAgentOptions(
         model="haiku",
@@ -211,8 +229,12 @@ async def _extract(
     return "".join(parts)
 
 
-async def capture(user_id: str, messages: list[str]) -> list[str]:
+async def capture(
+    user_id: str, messages: list[str], replies: list[str | None] | None = None,
+) -> list[str]:
     """Save lasting facts from *messages* to the user's memories. Never raises.
+
+    *replies* holds, for each message, the assistant reply it answers (or None).
 
     Returns the texts that still need capturing: all messages if extraction
     didn't get that far, or just the facts that could not be stored, so a retry
@@ -223,7 +245,7 @@ async def capture(user_id: str, messages: list[str]) -> list[str]:
         related = await _related(user_id, messages, existing)
         for m in existing:
             m["content"] = m["content"].removesuffix(_marker(user_id))
-        output = await _extract(messages, existing, related=related)
+        output = await _extract(messages, existing, related=related, replies=replies)
         # Tolerate a code fence or stray prose around the object.
         match = re.search(r"\{.*\}", output, re.DOTALL)
         data = json.loads(match.group()) if match else {}

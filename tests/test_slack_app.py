@@ -87,10 +87,10 @@ def _make_say(placeholder_ts="P001", channel="C001"):
 
 def _assert_sent_once(send_message, *args, **kwargs):
     """Assert the one send_message call, ignoring the auto-memory params
-    (typed_text, auto_recall), which TestAutoMemoryParams covers."""
+    (typed_text, auto_recall, previous_reply), which TestAutoMemoryParams covers."""
     send_message.assert_called_once()
     call = send_message.call_args
-    sent = {k: v for k, v in call.kwargs.items() if k not in ("typed_text", "auto_recall")}
+    sent = {k: v for k, v in call.kwargs.items() if k not in ("typed_text", "auto_recall", "previous_reply")}
     assert (call.args, sent) == (args, kwargs)
 
 
@@ -1069,13 +1069,13 @@ class TestImagePathUpload:
 class TestAutoMemoryParams:
     """What _handle_message tells send_message about recall and capture."""
 
-    async def _handle(self, handler="message", file_response=None, **event):
+    async def _handle(self, handler="message", file_response=None, history=None, **event):
         claude_manager = AsyncMock()
         claude_manager.send_message = AsyncMock(return_value=_mock_result("ok"))
         claude_manager.has_session = MagicMock(return_value=False)
         client = _make_client()
         client.conversations_replies = AsyncMock(return_value={"messages": [
-            {"user": "U777", "text": "EARLIER MESSAGE", "ts": "1"},
+            *(history or [{"user": "U777", "text": "EARLIER MESSAGE", "ts": "1"}]),
             {"user": "U001", "text": "latest", "ts": "2"},
         ]})
         http_client = AsyncMock()
@@ -1111,6 +1111,26 @@ class TestAutoMemoryParams:
         call = await self._handle(channel_type="channel", text="hello", thread_ts="1")
         assert call.kwargs.get("typed_text") == "hello"
         assert not call.kwargs.get("auto_recall")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("history,expected", [
+        ([("U001", "q"), ("B001", "Do it?")], "Do it?"),
+        ([("B001", "old"), ("U001", "q"), ("B001", "part 1"), ("B001", "part 2")], "part 1\npart 2"),
+        ([("B001", "old"), ("U001", "q")], None),
+    ])
+    async def test_dm_passes_the_reply_being_answered(self, history, expected):
+        messages = [{"user": u, "text": t, "ts": "1"} for u, t in history]
+        call = await self._handle(channel_type="im", text="yes", thread_ts="1", history=messages)
+        assert call.kwargs["previous_reply"] == expected
+
+    @pytest.mark.asyncio
+    async def test_channel_never_passes_a_previous_reply(self):
+        call = await self._handle(
+            "app_mention", text="<@B001> yes", thread_ts="1",
+            history=[{"user": "B001", "text": "Do it?", "ts": "1"}],
+        )
+        assert "Do it?" in call.kwargs["thread_context"]  # it was there to be used
+        assert call.kwargs["previous_reply"] is None
 
     @pytest.mark.asyncio
     async def test_thread_context_not_in_typed_text(self):

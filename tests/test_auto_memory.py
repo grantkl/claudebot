@@ -589,6 +589,27 @@ class TestExtract:
         assert "related_memories" in options.system_prompt
         assert "forget" in options.system_prompt and "later" in options.system_prompt
 
+    async def test_replies_are_paired_with_messages_and_keep_their_end(self):
+        calls = []
+
+        async def _query(*, prompt, options):
+            calls.append((prompt, options))
+            yield _FakeResultMessage("")
+
+        long_reply = "START" + "x" * 5000 + "OK to do it?"
+        await self._run(_query, messages=("I like tea", "yes"), replies=[None, long_reply])
+        [(prompt, options)] = calls
+        plain, answered = json.loads(prompt)["messages"]
+        assert plain == "I like tea"
+        assert answered["user_typed"] == "yes"
+        assert answered["assistant_said_before"].endswith("OK to do it?")
+        assert "START" not in answered["assistant_said_before"]
+        assert '{"assistant_said_before"' in options.system_prompt
+
+    async def test_capture_passes_replies_on(self, upstream, extract):
+        await auto_memory.capture(ME, ["yes"], replies=["Weekly?"])
+        assert extract.await_args.kwargs["replies"] == ["Weekly?"]
+
     def test_timeout_is_two_minutes(self):
         assert auto_memory.EXTRACT_TIMEOUT_SECONDS == 120
 

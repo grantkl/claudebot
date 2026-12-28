@@ -112,6 +112,8 @@ class SessionEntry:
     requester: _Requester = field(default_factory=_Requester)
     # Users whose memories were already recalled in this session.
     recalled_users: set[str] = field(default_factory=set)
+    # The latest reply and the user it was for, as context for memory capture.
+    last_reply: tuple[str | None, str] | None = None
 
 
 @dataclass(eq=False)
@@ -119,6 +121,7 @@ class _TypedText:
     text: str
     ready: bool = False  # its turn succeeded
     attempts: int = 0  # captures that failed to save it
+    reply: str | None = None  # the bot reply it answers, if that was to this user
 
 
 @dataclass
@@ -180,7 +183,7 @@ class ClaudeManager:
     async def remove_session(self, thread_ts: str) -> None:
         await self._remove_session(thread_ts)
 
-    async def send_message(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, typed_text: str | None = None, auto_recall: bool = False, _retry: bool = True) -> SendMessageResult:
+    async def send_message(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, typed_text: str | None = None, auto_recall: bool = False, previous_reply: str | None = None, _retry: bool = True) -> SendMessageResult:
         # Set only when this turn may use the user's memories.
         memory_user = (
             user_id if "memory" in self._mcp_servers and "memory" in (mcp_server_names or ()) else None
@@ -188,7 +191,14 @@ class ClaudeManager:
         typed: _TypedText | None = None
         if typed_text and memory_user and _retry:  # a retry is the same message
             # Queued now to keep typing order; captured only if the turn succeeds.
-            typed = _TypedText(typed_text)
+            # Read now, not under the session lock: an earlier message may still be
+            # in flight, and this one can't be answering a reply not yet given.
+            entry = self._sessions.get(thread_ts)
+            if entry and entry.last_reply:
+                # In a shared thread, never use a reply meant for someone else.
+                replied_to, reply = entry.last_reply
+                previous_reply = reply if replied_to == user_id else None
+            typed = _TypedText(typed_text, reply=previous_reply)
             queue = self._capture_queues.setdefault(memory_user, _CaptureQueue())
             queue.items.append(typed)
             queue.last_active = time.time()
@@ -555,6 +565,7 @@ class ClaudeManager:
                         new_paths = [p for p in unique if p not in text]
                         if new_paths:
                             text += "\n" + "\n".join(new_paths)
+                    entry.last_reply = (user_id, text)
                     return SendMessageResult(text=text, used_shopping_list_view=used_shopping_list_view)
                 except Exception as exc:
                     classified = classify_error(exc)
@@ -639,14 +650,18 @@ class ClaudeManager:
         queue.task = asyncio.create_task(self._run_capture(user_id, queue, batch))
 
     async def _run_capture(self, user_id: str, queue: _CaptureQueue, batch: list[_TypedText]) -> None:
-        unsaved = await auto_memory.capture(user_id, [i.text for i in batch])
+        texts = [i.text for i in batch]
+        unsaved = await auto_memory.capture(user_id, texts, replies=[i.reply for i in batch])
         if not unsaved:
             return
         # Facts left over from a partial failure aren't in the batch; they
         # inherit its highest count.
         attempts = {i.text: i.attempts for i in batch}
         most = max(attempts.values())
-        retry = [_TypedText(t, ready=True, attempts=attempts.get(t, most) + 1) for t in unsaved]
+        if unsaved == texts:  # nothing was processed: retry with the same context
+            retry = [_TypedText(i.text, ready=True, attempts=i.attempts + 1, reply=i.reply) for i in batch]
+        else:
+            retry = [_TypedText(t, ready=True, attempts=attempts.get(t, most) + 1) for t in unsaved]
         kept = [i for i in retry if i.attempts < CAPTURE_MAX_ATTEMPTS]
         if len(kept) < len(retry):
             logger.warning(
