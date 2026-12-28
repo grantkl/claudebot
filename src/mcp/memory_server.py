@@ -7,7 +7,8 @@ Slack user ID, the tag convention memories already use):
 
 - memory_store always adds the requester's tag and refuses tags that name
   another scope (another Slack user ID or the system scope). It drops the tag
-  reserved for automatically captured memories.
+  reserved for automatically captured memories, and tags what automated turns
+  save as a task log unless it is a preference.
 - memory_search / memory_list always filter with the requester's tag
   (``tag_match="all"``, so extra tags only narrow the result).
 - memory_delete only deletes a memory (by hash) tagged to the requester.
@@ -26,7 +27,7 @@ from typing import Any
 
 from claude_agent_sdk import SdkMcpTool, tool
 
-from ..auto_memory import AUTO_TAG
+from ..auto_memory import AUTO_TAG, PREFERENCE_TAG, TASK_LOG_TAG
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,13 @@ def _requester() -> str | None:
     from ..claude_client import current_user_id
 
     return current_user_id()
+
+
+def _automated() -> bool:
+    """True if a scheduled task or webhook, not a person, is calling the tool."""
+    from ..claude_client import is_automated_turn
+
+    return is_automated_turn()
 
 
 def _split_tags(raw: Any) -> list[str]:
@@ -172,6 +180,8 @@ async def memory_store(args: dict[str, Any]) -> dict[str, Any]:
         tags = _scoped_tags(metadata.get("tags", args.get("tags")), _scope(), for_store=True)
     except ValueError as e:
         return _error(str(e))
+    if _automated() and not {PREFERENCE_TAG, TASK_LOG_TAG} & {t.lower() for t in tags}:
+        tags.append(TASK_LOG_TAG)
     upstream_meta: dict[str, Any] = {"tags": tags}
     if metadata.get("type"):
         upstream_meta["type"] = metadata["type"]

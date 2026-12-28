@@ -139,6 +139,20 @@ class TestStore:
         assert "store" not in args
 
 
+class TestTaskLogTag:
+    @pytest.mark.parametrize("automated,tags,expected", [
+        (True, ["boat"], [ME, "boat", "task-log"]),
+        (True, None, [ME, "task-log"]),
+        (True, ["task-log"], [ME, "task-log"]),
+        (True, ["Preference"], [ME, "Preference"]),
+        (False, ["boat"], [ME, "boat"]),
+    ])
+    async def test_marks_what_automated_turns_save(self, upstream, automated, tags, expected):
+        with _as(ME), patch.object(memory_server, "_automated", return_value=automated):
+            await _store({"content": "x", "metadata": {"tags": tags}})
+        assert upstream.call_args.args[1]["metadata"]["tags"] == expected
+
+
 class TestSearch:
     async def test_forces_scope_and_all_match(self, upstream):
         with _as(ME):
