@@ -142,12 +142,10 @@ class TestRecall:
         block = await auto_memory.recall(ME, "what do I drink?")
         assert "likes tea" in block
         assert "other secret" not in block
-        [(name, args)] = upstream.calls
-        assert name == "memory_search"
+        assert all(ME in a["tags"] and a["tag_match"] == "all" for _, a in upstream.calls)
+        [args] = upstream.args("memory_search")
         assert args["query"] == "what do I drink?"
         assert args["tags"] == [ME]
-        assert args["tag_match"] == "all"
-        assert args["limit"] == 5
         assert args.get("mode", "semantic") == "semantic"
 
     async def test_scope_ignores_the_in_flight_requester(self, upstream):
@@ -194,6 +192,84 @@ class TestRecall:
         with caplog.at_level(logging.DEBUG):
             assert "SECRET-DIAGNOSIS" in await auto_memory.recall(ME, "health")
         assert "SECRET-DIAGNOSIS" not in caplog.text
+
+
+class TestStandingPreferences:
+    async def test_loaded_even_when_the_search_misses_them(self, upstream):
+        upstream.memories = [_memory("h1", "Keep replies short", ME, "preference")]
+        upstream.overrides["memory_search"] = _result("No memories found")
+        block = await auto_memory.recall(ME, "Save all")
+        assert "Keep replies short" in block
+        assert "standing preferences" in block
+        assert "never authorize" in block
+
+    async def test_not_repeated_among_the_relevant_ones(self, upstream):
+        upstream.memories = [
+            _memory("h1", "Keep replies short", ME, "preference"), _memory("h2", "Lives in Oslo", ME),
+        ]
+        block = await auto_memory.recall(ME, "x")
+        assert block.count("Keep replies short") == 1
+        assert "Lives in Oslo" in block
+
+    async def test_auto_captured_preferences_count_but_notes_do_not(self, upstream):
+        pref = {**_memory("h1", f"Likes tea (user {ME})", ME, AUTO), "memory_type": "preference_signal"}
+        note = _memory("h2", "Has a dog", ME, AUTO)
+        upstream.memories = [pref, note]
+        upstream.overrides["memory_search"] = _result("No memories found")
+        block = await auto_memory.recall(ME, "x")
+        assert "- Likes tea\n" in block  # user marker removed
+        assert "Has a dog" not in block
+
+    async def test_other_users_preferences_are_not_loaded(self, upstream):
+        upstream.memories = [_memory("h1", "other secret", OTHER, "preference")]
+        assert await auto_memory.recall(ME, "x") is None
+
+    async def test_newest_are_kept_and_the_latest_comes_last(self, upstream):
+        upstream.memories = [
+            {**_memory(f"h{i}", f"pref-{i:02d}", ME, "preference"), "created_at": i} for i in range(60)
+        ]
+        upstream.overrides["memory_search"] = _result("No memories found")
+        block = await auto_memory.recall(ME, "x")
+        assert "pref-09" not in block
+        assert block.index("pref-10") < block.index("pref-59")
+
+    async def test_total_size_is_limited(self, upstream):
+        upstream.memories = [
+            {**_memory(f"h{i}", f"pref-{i}" + "x" * 3000, ME, "preference"), "created_at": i} for i in range(5)
+        ]
+        upstream.overrides["memory_search"] = _result("No memories found")
+        block = await auto_memory.recall(ME, "x")
+        assert len(block) < 9000
+        assert "pref-4" in block and "pref-0" not in block
+
+    @pytest.mark.parametrize("broken,kept", [("memory_list", "Lives in Oslo"), ("memory_search", "Keep replies short")])
+    @pytest.mark.parametrize("failure", [RuntimeError("boom"), _result("not json, no hits")])
+    async def test_one_lookup_failing_keeps_the_other(self, upstream, broken, kept, failure):
+        upstream.memories = [
+            _memory("h1", "Keep replies short", ME, "preference"), _memory("h2", "Lives in Oslo", ME),
+        ]
+        upstream.overrides[broken] = failure
+        assert kept in await auto_memory.recall(ME, "x")
+
+
+class TestTaskLogs:
+    LOGS = ["task-log", "squeeze_watchlist", "boat_watch_state", "trump_watch_themes"]
+
+    async def test_left_out_of_chats_without_using_up_places(self, upstream):
+        upstream.memories = [_memory(f"l{i}", f"log {i}", ME, self.LOGS[i % 4]) for i in range(80)]
+        upstream.memories.append(_memory("h1", "Lives in Oslo", ME))
+        block = await auto_memory.recall(ME, "x")
+        assert "Lives in Oslo" in block
+        assert "log " not in block
+
+    async def test_still_recalled_for_tasks(self, upstream):
+        upstream.memories = [_memory("l1", "seen listing 42", ME, "task-log")]
+        assert "seen listing 42" in await auto_memory.recall(ME, "x", include_task_logs=True)
+
+    async def test_at_most_five_multiline_memories(self, upstream):
+        upstream.memories = [_memory(f"h{i}", f"fact {i}\n\nmore {i}", ME) for i in range(8)]
+        block = await auto_memory.recall(ME, "x")
+        assert "more 4" in block and "fact 5" not in block
 
 
 class TestCaptureStore:
@@ -588,6 +664,16 @@ class TestExtract:
         assert "Prefers black tea" in prompt
         assert "related_memories" in options.system_prompt
         assert "forget" in options.system_prompt and "later" in options.system_prompt
+
+    async def test_feedback_on_the_assistant_is_asked_for(self):
+        calls = []
+
+        async def _query(*, prompt, options):
+            calls.append(options.system_prompt)
+            yield _FakeResultMessage("")
+
+        await self._run(_query)
+        assert "Feedback on how the assistant works is a preference" in calls[0]
 
     async def test_replies_are_paired_with_messages_and_keep_their_end(self):
         calls = []

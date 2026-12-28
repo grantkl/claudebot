@@ -1333,7 +1333,7 @@ class TestAutoRecall:
         manager, client = _memory_manager(), _reply_client()
         await _send(manager, [client], "one", typed_text="one", auto_recall=True)
         await _send(manager, [], "two", typed_text="two", auto_recall=True)
-        memory.recall.assert_awaited_once_with("U1", "one")
+        memory.recall.assert_awaited_once_with("U1", "one", include_task_logs=False)
         first, second = _queries(client)
         assert first.startswith(BLOCK) and first.endswith("one")
         assert second == "two"
@@ -1341,11 +1341,11 @@ class TestAutoRecall:
     async def test_searches_with_typed_text_not_attachments(self, memory):
         await _send(_memory_manager(), [_reply_client()], "hi\n\n[file dump]",
                     typed_text="hi", auto_recall=True)
-        memory.recall.assert_awaited_once_with("U1", "hi")
+        memory.recall.assert_awaited_once_with("U1", "hi", include_task_logs=False)
 
-    async def test_falls_back_to_text(self, memory):
+    async def test_automated_turn_searches_with_its_text_and_includes_logs(self, memory):
         await _send(_memory_manager(), [_reply_client()], "task prompt", auto_recall=True)
-        memory.recall.assert_awaited_once_with("U1", "task prompt")
+        memory.recall.assert_awaited_once_with("U1", "task prompt", include_task_logs=True)
 
     async def test_off_by_default(self, memory):
         client = _reply_client()
@@ -1371,7 +1371,7 @@ class TestAutoRecall:
         memory.recall.assert_awaited_once()
 
     async def test_each_user_gets_their_own_recall_once(self, memory):
-        memory.recall.side_effect = lambda user_id, query: f"[memories of {user_id}]"
+        memory.recall.side_effect = lambda user_id, query, **_: f"[memories of {user_id}]"
         manager, client = _memory_manager(), _reply_client()
         for user, text in [("U1", "a"), ("U2", "b"), ("U2", "c"), ("U1", "d")]:
             await _send(manager, [client], text, user_id=user, auto_recall=True)
@@ -1416,6 +1416,14 @@ async def _go_idle(manager, seconds=601):
         queue.last_active = time.time() - seconds
     await manager._flush_idle_captures()
     await _settle()
+
+    @pytest.mark.parametrize("typed,automated", [(None, True), ("", False), ("hi", False)])
+    async def test_tools_can_tell_automated_turns(self, memory, typed, automated):
+        """An image without text is still a chat; the flag follows the current turn."""
+        manager = _memory_manager()
+        await _send(manager, [_reply_client()], typed_text="first" if automated else None)
+        await _send(manager, [], typed_text=typed)
+        assert manager._sessions["t1"].requester.automated is automated
 
 
 class _GatedClient(_FakeClaudeSDKClient):
