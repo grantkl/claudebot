@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
+import httpx
 import pytest
 import yaml
 
@@ -25,6 +26,7 @@ sys.modules.setdefault("slack_sdk", _mock_slack_sdk)
 sys.modules.setdefault("slack_sdk.web", _mock_slack_sdk.web)
 sys.modules.setdefault("slack_sdk.web.async_client", _mock_slack_sdk.web.async_client)
 
+from src.error_utils import ClaudeUnreachableError, PartialTurnError  # noqa: E402
 from src.scheduler import NOTHING_TO_REPORT, TaskDefinition, TaskScheduler, TaskState  # noqa: E402
 
 
@@ -1435,3 +1437,205 @@ class TestInvalidSchedules:
         assert list(scheduler._tasks) == ["before", "bad", "after"]
         assert scheduler.reload_tasks() == 3
         assert scheduler.list_tasks()[1]["schedule_error"]
+
+
+# ---------------------------------------------------------------------------
+# TestOutage
+# ---------------------------------------------------------------------------
+class _StopLoop(BaseException):
+    """Ends the scheduler loop from a patched sleep."""
+
+
+def _partial_unreachable():
+    exc = PartialTurnError(["gmail_send({})"])
+    exc.__cause__ = ClaudeUnreachableError("API Error: 502")
+    return exc
+
+
+def _outage_scheduler(tmp_path, *task_overrides):
+    """A scheduler whose recovery is only run when a test calls _recover()."""
+    tasks = [
+        {**_sample_task_data(), "id": f"t{i}", "name": f"Task {i}", "created_by": "U_SUPER", **o}
+        for i, o in enumerate(task_overrides or ({},))
+    ]
+    scheduler = _make_scheduler(tmp_path, tasks=tasks)
+    scheduler._claude_manager.send_message = AsyncMock(return_value=_mock_result("all good"))
+    return scheduler
+
+
+async def _run_loop_once(scheduler):
+    """Run one pass of the main loop and wait for the tasks it started."""
+    with patch("src.scheduler.asyncio.sleep", AsyncMock(side_effect=[None, _StopLoop()])):
+        with pytest.raises(_StopLoop):
+            await scheduler._scheduler_loop()
+    await asyncio.gather(*scheduler._in_flight)
+
+
+async def _recover(scheduler, online=(True,)):
+    """Run _recover without waiting; returns the waits it asked for."""
+    sleep = AsyncMock()
+    with (
+        patch("src.scheduler.asyncio.sleep", sleep),
+        patch.object(scheduler, "_is_online", AsyncMock(side_effect=list(online))),
+    ):
+        await scheduler._recover()
+    return [c.args[0] for c in sleep.call_args_list]
+
+
+@pytest.fixture
+def slack():
+    """The Slack client the scheduler DMs through."""
+    client = AsyncMock()
+    with patch("slack_sdk.web.async_client.AsyncWebClient", return_value=client):
+        yield client
+
+
+def _dms(slack):
+    return [c.kwargs["text"] for c in slack.chat_postMessage.call_args_list]
+
+
+class TestOutage:
+    async def _fail(self, scheduler, task_id="t0", exc=None):
+        """Run a task with Claude unreachable, without starting recovery."""
+        ok = scheduler._claude_manager.send_message
+        scheduler._claude_manager.send_message = AsyncMock(
+            side_effect=exc or ClaudeUnreachableError("API Error: 502 Bad Gateway")
+        )
+        with patch.object(scheduler, "_recover", AsyncMock()):
+            await scheduler._execute_task(scheduler._tasks[task_id])
+        scheduler._claude_manager.send_message = ok
+
+    async def test_unreachable_marks_missed_without_dm_or_failure_count(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path)
+        for _ in range(6):
+            await self._fail(scheduler)
+        state = scheduler._state["t0"]
+        assert (state.missed, state.paused, state.consecutive_failures) == (True, False, 0)
+        assert state.last_run_time is None
+        assert scheduler._offline_since is not None
+        assert _dms(slack) == []
+
+    async def test_ordinary_failure_does_not_go_offline(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path)
+        await self._fail(scheduler, exc=RuntimeError("boom"))
+        assert scheduler._offline_since is None
+        assert scheduler._state["t0"].consecutive_failures == 1
+
+    async def test_loop_holds_due_tasks_while_offline(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path)
+        scheduler._offline_since = time.time()
+        await _run_loop_once(scheduler)
+        scheduler._claude_manager.send_message.assert_not_called()
+        assert scheduler._state["t0"].missed is True
+
+    async def test_never_run_cron_task_is_rerun_after_its_minute_passed(self, tmp_path, slack):
+        far_off = (datetime.now(ZoneInfo("US/Pacific")) - timedelta(hours=2)).strftime("%M %H * * *")
+        scheduler = _outage_scheduler(tmp_path, {"cron": far_off, "interval_seconds": None})
+        await _run_loop_once(scheduler)
+        scheduler._claude_manager.send_message.assert_not_called()  # not due by schedule
+        scheduler._state["t0"] = TaskState(missed=True)
+        await _run_loop_once(scheduler)
+        scheduler._claude_manager.send_message.assert_called_once()
+        assert scheduler._state["t0"].missed is False
+
+    async def test_missed_survives_restart(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path)
+        await self._fail(scheduler)
+        reloaded = _make_scheduler(tmp_path, tasks=[{**_sample_task_data(), "id": "t0"}])
+        assert reloaded._state["t0"].missed is True
+
+    async def test_recovery_reruns_each_missed_task_once_with_one_summary(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path, {}, {}, {})
+        for task_id in ("t0", "t1"):
+            await self._fail(scheduler, task_id)
+        scheduler._state["t2"] = TaskState(last_run_time=datetime.now(timezone.utc).isoformat())
+
+        await _recover(scheduler, online=(False, False, True))
+        await _run_loop_once(scheduler)
+        await _run_loop_once(scheduler)
+
+        assert scheduler._claude_manager.send_message.call_count == 2
+        summaries = [t for t in _dms(slack) if "couldn't reach" in t]
+        assert len(summaries) == 1
+        assert "2 missed task(s) now: Task 0, Task 1" in summaries[0]
+
+    async def test_stays_offline_while_claude_still_fails(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path, {}, {})
+        for task_id in ("t0", "t1"):
+            await self._fail(scheduler, task_id)
+        scheduler._claude_manager.send_message = AsyncMock(side_effect=[
+            ClaudeUnreachableError("529"), _partial_unreachable(), _mock_result("ok"),
+        ])
+        waits = await _recover(scheduler, online=(True, True, True))
+        assert waits == [60, 120, 240]
+        assert len([t for t in _dms(slack) if "couldn't reach" in t]) == 1
+
+    async def test_interrupted_turn_is_reported_but_not_rerun(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path)
+        await self._fail(scheduler, exc=_partial_unreachable())
+        assert scheduler._state["t0"].missed is False
+        await _recover(scheduler)
+        await _run_loop_once(scheduler)
+        scheduler._claude_manager.send_message.assert_not_called()
+        assert len(_dms(slack)) == 1
+        assert "not rerun" in _dms(slack)[0] and "Task 0" in _dms(slack)[0]
+
+    async def test_owners_only_hear_about_their_own_tasks(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path, {"output": "silent"}, {"output": "silent", "created_by": "U_OTHER"})
+        for task_id in ("t0", "t1"):
+            await self._fail(scheduler, task_id)
+        await _recover(scheduler)
+        sent = {c.kwargs["channel"]: c.kwargs["text"] for c in slack.chat_postMessage.call_args_list}
+        assert set(sent) == {"U_SUPER", "U_OTHER"}
+        assert "Task 1" not in sent["U_SUPER"] and "Task 0" not in sent["U_OTHER"]
+
+    async def test_undelivered_result_is_resent_without_rerunning(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path)
+        slack.chat_postMessage.side_effect = ConnectionError("no such name")
+        with patch.object(scheduler, "_recover", AsyncMock()):
+            await scheduler._execute_task(scheduler._tasks["t0"])
+        slack.chat_postMessage.side_effect = None
+        slack.chat_postMessage.reset_mock()
+
+        await _recover(scheduler)
+        assert _dms(slack) == ["*[Task 0]*\nall good"]
+        scheduler._claude_manager.send_message.assert_called_once()
+
+    async def test_slack_api_error_is_not_an_outage(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path)
+        slack.chat_postMessage.side_effect = RuntimeError("channel_not_found")
+        await scheduler._execute_task(scheduler._tasks["t0"])
+        assert scheduler._offline_since is None
+        assert scheduler._undelivered == []
+
+    async def test_paused_task_is_not_rerun(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path)
+        await self._fail(scheduler)
+        scheduler.pause_task("t0")
+        assert scheduler._state["t0"].missed is False
+        await _recover(scheduler)
+        scheduler._claude_manager.send_message.assert_not_called()
+
+    async def test_stop_cancels_recovery(self, tmp_path, slack):
+        scheduler = _outage_scheduler(tmp_path)
+        scheduler._go_offline(time.time())
+        recovery = scheduler._recovery_task
+        await scheduler.stop()
+        assert recovery.cancelled()
+
+    @pytest.mark.parametrize(("statuses", "online"), [
+        ((404, 200), True), ((502,), False), ((404, 503), False), ((None,), False),
+    ])
+    async def test_is_online(self, tmp_path, statuses, online):
+        scheduler = _outage_scheduler(tmp_path)
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.get.side_effect = [
+            httpx.ConnectError("no such name") if s is None else MagicMock(status_code=s) for s in statuses
+        ]
+        with (
+            patch("src.scheduler.httpx.AsyncClient", return_value=client),
+            patch.dict("os.environ", {"ANTHROPIC_BASE_URL": "http://auth-proxy:8080"}),
+        ):
+            assert await scheduler._is_online() is online
+        assert client.get.call_args_list[0].args == ("http://auth-proxy:8080",)

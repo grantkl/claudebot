@@ -2,6 +2,11 @@ services:
   auth-proxy:
     image: nginx:alpine
     env_file: .env
+    # Docker's default DNS goes through the Mac, which can cache a false "no such
+    # name" for an hour after an internet outage. Ask public DNS directly instead.
+    dns: &public_dns
+      - 1.1.1.1
+      - 8.8.8.8
     volumes:
       - ./proxy/default.conf.template:/etc/nginx/templates/default.conf.template:ro
     restart: unless-stopped
@@ -37,6 +42,10 @@ services:
     depends_on:
       - auth-proxy
       - memory
+    dns: *public_dns
+    # Only Docker's default DNS knows this name, so public DNS needs it spelled out.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "${WEBHOOK_PORT:-8081}:8081"
     volumes:
