@@ -48,6 +48,20 @@ class PartialTurnError(Exception):
         super().__init__(f"Turn failed after {len(tool_calls)} tool call(s): {', '.join(tool_calls)}")
 
 
+class ClaudeUnreachableError(Exception):
+    """The Claude API couldn't be reached or returned a server error.
+
+    Raised after the Claude CLI has used up its own retries.
+    """
+
+
+def is_claude_unreachable(error: BaseException) -> bool:
+    """Whether *error* means Claude was unreachable, including partway through a turn."""
+    if isinstance(error, PartialTurnError):
+        return isinstance(error.__cause__, ClaudeUnreachableError)
+    return isinstance(error, ClaudeUnreachableError)
+
+
 def plan_limit_notice(source: str | BaseException) -> str | None:
     """Return Claude's own plan-limit notice from a response or exception, if any.
 
@@ -82,6 +96,14 @@ def classify_error(error: Exception) -> ClassifiedError:
             ),
             log_message=f"PartialTurnError: {_truncate(error_str, 300)} (cause: {error.__cause__!r})",
             retryable=False,
+        )
+
+    if isinstance(error, ClaudeUnreachableError):
+        return ClassifiedError(
+            category="network_error",
+            user_message="I couldn't reach Claude just now. This is usually temporary, so please try again in a few minutes.",
+            log_message=f"Claude unreachable: {_truncate(error_str, 300)}",
+            retryable=True,
         )
 
     # Google API HTTP errors (googleapiclient.errors.HttpError)

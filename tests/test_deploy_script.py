@@ -84,3 +84,11 @@ class TestSdkRefresh:
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+class TestComposeDns:
+    def test_containers_skip_the_hosts_dns_cache(self) -> None:
+        services = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text())["services"]
+        assert services["auth-proxy"]["dns"] == services["claudebot"]["dns"] == ["1.1.1.1", "8.8.8.8"]
+        # Public DNS can't resolve this name; HomeKit and Webull need it.
+        assert "host.docker.internal:host-gateway" in services["claudebot"]["extra_hosts"]

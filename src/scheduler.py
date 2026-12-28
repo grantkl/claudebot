@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -13,14 +14,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+import httpx
 import yaml
 from croniter import croniter
 
 from . import activity_log
 from .authorized_users import AUTHORIZED_MCP_SERVERS, EVERYONE_MCP_SERVERS, FILESYSTEM_TOOLS
-from .error_utils import PartialTurnError, classify_error, plan_limit_notice
+from .error_utils import PartialTurnError, classify_error, is_claude_unreachable, plan_limit_notice
 
 if TYPE_CHECKING:
+    from slack_sdk.web.async_client import AsyncWebClient
+
     from .claude_client import ClaudeManager
     from .config import Config
 
@@ -31,6 +35,11 @@ NOTHING_TO_REPORT = "NOTHING_TO_REPORT"
 # What computing a next run raises for a bad schedule: croniter errors are
 # ValueErrors, and values of the wrong type raise the other two.
 _SCHEDULE_ERRORS = (ValueError, AttributeError, TypeError)
+
+# While offline: how often to check the connection, and the longest wait between
+# trial runs when the connection looks fine but Claude still fails.
+_OFFLINE_CHECK_SECONDS = 60
+_OFFLINE_MAX_WAIT_SECONDS = 900
 
 # Fields a scheduler_update_task call may change. id and created_by are fixed.
 _UPDATABLE_FIELDS = {
@@ -60,6 +69,7 @@ class TaskState:
     consecutive_failures: int = 0
     paused: bool = False
     rate_limit_paused: bool = False  # True if paused by rate limiter
+    missed: bool = False  # True if due while offline; run once when back
 
 
 class TaskScheduler:
@@ -84,6 +94,11 @@ class TaskScheduler:
         self._executing_ids: set[str] = set()
         self._tz = ZoneInfo(config.scheduler_timezone)
         self._rate_limit_resume_task: asyncio.Task[None] | None = None
+        # Set while Claude or Slack is unreachable; no tasks start meanwhile
+        self._offline_since: float | None = None
+        self._recovery_task: asyncio.Task[None] | None = None
+        self._interrupted: list[TaskDefinition] = []  # cut off mid-turn; not rerun
+        self._undelivered: list[tuple[str, str]] = []  # (recipient, message)
         # Bad schedules already logged, by task id
         self._logged_bad_schedules: dict[str, tuple[Any, Any]] = {}
 
@@ -180,6 +195,7 @@ class TaskScheduler:
                     consecutive_failures=state_data.get("consecutive_failures", 0),
                     paused=state_data.get("paused", False),
                     rate_limit_paused=state_data.get("rate_limit_paused", False),
+                    missed=state_data.get("missed", False),
                 )
         except (json.JSONDecodeError, OSError):
             logger.exception("Failed to load scheduler state from %s", self._state_file)
@@ -195,6 +211,7 @@ class TaskScheduler:
                 "consecutive_failures": state.consecutive_failures,
                 "paused": state.paused,
                 "rate_limit_paused": state.rate_limit_paused,
+                "missed": state.missed,
             }
         with open(path, "w") as f:
             json.dump(data, f, indent=2)
@@ -210,6 +227,12 @@ class TaskScheduler:
             self._rate_limit_resume_task.cancel()
             try:
                 await self._rate_limit_resume_task
+            except asyncio.CancelledError:
+                pass
+        if self._recovery_task is not None:
+            self._recovery_task.cancel()
+            try:
+                await self._recovery_task
             except asyncio.CancelledError:
                 pass
         if self._loop_task is not None:
@@ -246,7 +269,13 @@ class TaskScheduler:
                             logger.error("Skipping task %s: invalid schedule: %s", task_id, e)
                         continue
                     self._logged_bad_schedules.pop(task_id, None)
-                    if next_run is not None and next_run <= now:
+                    if state.missed or (next_run is not None and next_run <= now):
+                        if self._offline_since is not None:
+                            if not state.missed:
+                                state.missed = True
+                                self._state[task_id] = state
+                                self._save_state()
+                            continue
                         self._executing_ids.add(task_id)
                         t = asyncio.create_task(self._execute_with_semaphore(task))
                         self._in_flight.add(t)
@@ -292,6 +321,7 @@ class TaskScheduler:
         logger.info("Executing scheduled task: %s (%s)", task.name, task_id)
 
         started = time.monotonic()
+        started_at = time.time()
         activity: dict[str, Any] | None = None  # stays None if the run is cancelled
         try:
             # The task runs as its owner: user_id scopes per-user tools (e.g.
@@ -319,6 +349,7 @@ class TaskScheduler:
 
             state.last_run_time = time.strftime("%Y-%m-%dT%H:%M:%S%z")
             state.consecutive_failures = 0
+            state.missed = False
 
             # Send DM if response is actionable
             outcome = "silent"
@@ -362,6 +393,19 @@ class TaskScheduler:
                 "error": error_msg[:300],
             }
 
+            if is_claude_unreachable(exc):
+                # Not the task's fault, so it doesn't count toward auto-pausing
+                if isinstance(exc, PartialTurnError):
+                    # Rerunning could repeat side effects; wait for the next schedule
+                    state.last_run_time = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                    state.missed = False
+                    self._interrupted.append(task)
+                else:
+                    state.missed = True
+                self._go_offline(started_at)
+                return
+
+            state.missed = False
             state.consecutive_failures += 1
             if state.consecutive_failures >= 5:
                 state.paused = True
@@ -398,12 +442,108 @@ class TaskScheduler:
         recipients = [user_id] if user_id else list(self._config.superuser_ids)
         delivered = False
         for recipient in recipients:
-            try:
-                await client.chat_postMessage(channel=recipient, text=message, unfurl_links=False, unfurl_media=False)
-                delivered = True
-            except Exception:
-                logger.exception("Failed to send DM to %s", recipient)
+            delivered = await self._post_dm(client, recipient, message) or delivered
         return delivered
+
+    async def _post_dm(self, client: AsyncWebClient, recipient: str, message: str) -> bool:
+        """Post one DM. If Slack can't be reached, keep it to send once back online."""
+        try:
+            await client.chat_postMessage(channel=recipient, text=message, unfurl_links=False, unfurl_media=False)
+            return True
+        except OSError:  # includes aiohttp's connection errors and timeouts
+            logger.exception("Couldn't reach Slack to DM %s; will resend once back online", recipient)
+            self._undelivered.append((recipient, message))
+            self._go_offline(time.time())
+        except Exception:
+            logger.exception("Failed to send DM to %s", recipient)
+        return False
+
+    # --- Outage handling ---
+
+    def _go_offline(self, since: float) -> None:
+        """Stop starting tasks until Claude and Slack are reachable again."""
+        if self._offline_since is not None:
+            return
+        self._offline_since = since
+        logger.warning("Claude or Slack is unreachable; holding scheduled tasks until it's back")
+        self._recovery_task = asyncio.create_task(self._recover())
+
+    async def _is_online(self) -> bool:
+        """Whether both the Claude API and Slack can be reached."""
+        claude_url = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                for url in (claude_url, "https://slack.com/api/api.test"):
+                    # Any answer below 500 will do; auth-proxy sends 502 when cut off
+                    if (await client.get(url)).status_code >= 500:
+                        return False
+        except httpx.HTTPError:
+            return False
+        return True
+
+    def _missed_tasks(self) -> list[TaskDefinition]:
+        return [
+            task for task_id, task in self._tasks.items()
+            if task.enabled
+            and task_id not in self._executing_ids
+            and (state := self._state.get(task_id)) is not None
+            and state.missed and not state.paused
+        ]
+
+    async def _recover(self) -> None:
+        """Wait for the connection, then release missed tasks and unsent DMs."""
+        wait = _OFFLINE_CHECK_SECONDS
+        while True:
+            await asyncio.sleep(wait)
+            try:
+                if not await self._is_online():
+                    wait = _OFFLINE_CHECK_SECONDS
+                    continue
+                # Try one task first: Claude can still fail with the connection up
+                trial = self._missed_tasks()[:1]
+                if trial:
+                    cut_off = len(self._interrupted)
+                    self._executing_ids.add(trial[0].id)
+                    await self._execute_with_semaphore(trial[0])
+                    if self._state[trial[0].id].missed or len(self._interrupted) > cut_off:
+                        wait = min(wait * 2, _OFFLINE_MAX_WAIT_SECONDS)
+                        continue
+                break
+            except Exception:
+                logger.exception("Error while waiting to come back online")
+
+        since, self._offline_since = self._offline_since, None
+        rerun = trial + self._missed_tasks()  # the main loop picks up the rest
+        interrupted, self._interrupted = self._interrupted, []
+        undelivered, self._undelivered = self._undelivered, []
+        logger.info(
+            "Back online. Missed tasks to run: %d, interrupted: %d, unsent DMs: %d",
+            len(rerun), len(interrupted), len(undelivered),
+        )
+        await self._send_outage_summary(since or time.time(), rerun, interrupted)
+
+        from slack_sdk.web.async_client import AsyncWebClient
+
+        client = AsyncWebClient(token=self._slack_token)
+        for recipient, message in undelivered:
+            await self._post_dm(client, recipient, message)
+
+    async def _send_outage_summary(
+        self, since: float, rerun: list[TaskDefinition], interrupted: list[TaskDefinition],
+    ) -> None:
+        """Tell each owner which of their tasks an outage affected."""
+        start, end = (
+            datetime.fromtimestamp(t, tz=self._tz).strftime("%a %-I:%M %p") for t in (since, time.time())
+        )
+        for owner in dict.fromkeys(task.created_by for task in rerun + interrupted):
+            lines = [f"I couldn't reach Claude or Slack from {start} to {end}."]
+            if names := [t.name for t in rerun if t.created_by == owner]:
+                lines.append(f"Running {len(names)} missed task(s) now: {', '.join(names)}")
+            if names := list(dict.fromkeys(t.name for t in interrupted if t.created_by == owner)):
+                lines.append(
+                    f"Cut off partway and not rerun, in case some steps already happened: {', '.join(names)}"
+                )
+            await self._send_dm("\n".join(lines), "Back online", user_id=owner)
 
     # --- Rate limit handling ---
 
@@ -706,6 +846,7 @@ class TaskScheduler:
             return False
         state = self._state.setdefault(task_id, TaskState())
         state.paused = True
+        state.missed = False  # resuming later shouldn't trigger a stale run
         self._save_state()
         return True
 

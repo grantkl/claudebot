@@ -72,7 +72,7 @@ from claude_agent_sdk import (
 
 from . import auto_memory
 from .config import Config
-from .error_utils import PartialTurnError, classify_error
+from .error_utils import ClaudeUnreachableError, PartialTurnError, classify_error
 
 logger = logging.getLogger(__name__)
 
@@ -538,8 +538,10 @@ class ClaudeManager:
                     screenshot_paths: list[str] = []
                     used_shopping_list_view = False
                     stop_reason: str | None = None
+                    api_error: str | None = None  # from the latest assistant message
                     async for msg in entry.client.receive_response():
                         if isinstance(msg, AssistantMessage):
+                            api_error = getattr(msg, "error", None)
                             for block in msg.content:
                                 if isinstance(block, TextBlock):
                                     response_parts.append(block.text)
@@ -571,6 +573,9 @@ class ClaudeManager:
                                         used_shopping_list_view = True
                         elif isinstance(msg, ResultMessage):
                             stop_reason = getattr(msg, "stop_reason", None)
+                            # The CLI reports an API failure as ordinary reply text.
+                            if getattr(msg, "is_error", False) and api_error == "server_error":
+                                raise ClaudeUnreachableError(getattr(msg, "result", None) or "no details")
                             break
                     text = "".join(response_parts)
                     logger.info(
@@ -595,7 +600,8 @@ class ClaudeManager:
                             thread_ts, len(tool_calls), tool_calls, classified.category, classified.log_message,
                         )
                         raise PartialTurnError(tool_calls) from exc
-                    if _retry:
+                    # The CLI already retried an unreachable API for minutes.
+                    if _retry and not isinstance(exc, ClaudeUnreachableError):
                         logger.warning(
                             "Session error for thread %s [%s]: %s — retrying with fresh session",
                             thread_ts, classified.category, classified.log_message,

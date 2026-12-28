@@ -79,6 +79,8 @@ Tools that act for a user read `current_user_id()` (claude_client.py), which rep
 
 In Docker, an nginx sidecar (`auth-proxy`) injects real credentials into outbound Anthropic API calls. The bot container only sees a dummy token and routes requests through `http://auth-proxy:8080`. Real tokens stay in `.env` on the host, never reaching the bot container.
 
+Both containers use public DNS servers (`dns:` in `docker-compose.yml`), because Docker's default goes through the Mac, which can cache a false "no such name" for an hour after an internet outage. That is also why `host.docker.internal` needs its `extra_hosts` entry. `deploy.sh` only recreates the bot, so after changing `auth-proxy` settings run `docker compose up -d --no-deps auth-proxy`.
+
 ### MCP Integrations
 
 When `ENABLE_MCP=true`, MCP servers are built once at startup and selectively injected into Claude sessions based on user tier. Available servers:
@@ -124,6 +126,8 @@ tasks:
 **Management:** Users manage tasks via Slack conversation using scheduler MCP tools (`scheduler_list_tasks`, `scheduler_get_task`, `scheduler_add_task`, `scheduler_update_task`, `scheduler_remove_task`, `scheduler_pause_task`, `scheduler_resume_task`, `scheduler_trigger_task`, `scheduler_reload`). Superusers may update/remove/pause/resume/trigger any task; everyone else only their own. Adding a task with an existing id is refused, and so is adding or updating with an invalid cron. A bad schedule hand-edited into the YAML still loads; only that task is skipped, with one logged error.
 
 **Circuit breaker:** Tasks that fail 5 consecutive times are auto-paused with a DM notification.
+
+**Outages:** when Claude is unreachable (`ClaudeUnreachableError`: the CLI's own retries ended in a server or connection error) or a DM can't reach Slack, the scheduler goes offline. No task starts, tasks that come due are marked `missed` in the state file, and nothing counts toward the circuit breaker. It checks both services every minute, then tries one missed task; if Claude still fails it waits longer, up to 15 minutes. Once that works, each missed task runs once, results that couldn't be sent are sent, and each affected owner gets one summary DM. A task cut off after a tool call is named in the summary but not rerun until its next schedule. Unsent results are held in memory, so a restart loses them; `missed` flags survive.
 
 **Activity log:** `src/activity_log.py` appends one JSON line per scheduled task run and per handled Slack message to `data/activity.jsonl`. Entries older than 60 days are pruned at bot startup, once a day while it runs, and each time `self_review_report` runs. Recorded: timestamp, task or user ID, outcome, duration, error category, the task error (first 300 characters; tool names only for a `PartialTurnError`), and the message text for superusers only (first 500 characters, no attachments). Task outcomes are `reported`, `delivery_failed` (ran, but no recipient got the DM), `nothing_to_report`, `silent`, `failed` and `rate_limited`; message outcomes are `ok`, `failed` (including Slack errors before the Claude call) and `rate_limited`. Never recorded: task prompts, Claude's responses, or other users' message text.
 

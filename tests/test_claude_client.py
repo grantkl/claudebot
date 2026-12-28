@@ -21,6 +21,7 @@ class _FakeTextBlock:
 class _FakeAssistantMessage:
     content: list
     role: str = "assistant"
+    error: str | None = None
 
 
 @dataclass
@@ -34,6 +35,8 @@ class _FakeToolUseBlock:
 @dataclass
 class _FakeResultMessage:
     stop_reason: str = "end_turn"
+    is_error: bool = False
+    result: str | None = None
 
 
 class _FakeClaudeAgentOptions:
@@ -79,7 +82,7 @@ sys.modules["claude_agent_sdk"] = _mock_sdk
 sys.modules.pop("src.claude_client", None)
 
 from src.claude_client import ClaudeManager, SendMessageResult, SessionEntry  # noqa: E402
-from src.error_utils import PartialTurnError, classify_error  # noqa: E402
+from src.error_utils import ClaudeUnreachableError, PartialTurnError, classify_error  # noqa: E402
 
 if _orig_sdk is not None:
     sys.modules["claude_agent_sdk"] = _orig_sdk
@@ -218,6 +221,52 @@ class TestClaudeManager:
         assert "options_buy" in str(excinfo.value)
         assert "may have" in classify_error(excinfo.value).user_message
         assert classify_error(excinfo.value).retryable is False
+
+    @staticmethod
+    def _api_failure(error):
+        """What the CLI sends when an API call fails: reply text plus error flags."""
+        text = "API Error: 502 Bad Gateway"
+        return [
+            _FakeAssistantMessage(content=[_FakeTextBlock(text=text)], error=error),
+            _FakeResultMessage(stop_reason="stop_sequence", is_error=True, result=text),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_unreachable_api_raises_instead_of_replying(self):
+        """The CLI's error text is not an answer, and it already did its own retries."""
+        manager = ClaudeManager(_make_config())
+        client = _FakeClaudeSDKClient()
+        client.set_responses(self._api_failure("server_error"))
+        with patch("src.claude_client.ClaudeSDKClient", return_value=client):
+            with pytest.raises(ClaudeUnreachableError, match="502") as excinfo:
+                await manager.send_message("t1", "hello")
+
+        assert client.query.call_count == 1
+        assert "t1" not in manager._sessions
+        assert "502" not in classify_error(excinfo.value).user_message
+
+    @pytest.mark.asyncio
+    async def test_unreachable_api_after_tool_call_is_a_partial_turn(self):
+        manager = ClaudeManager(_make_config())
+        client = _FakeClaudeSDKClient()
+        client.set_responses([
+            _FakeAssistantMessage(content=[_FakeToolUseBlock(name="gmail_list", input={})]),
+            *self._api_failure("server_error"),
+        ])
+        with patch("src.claude_client.ClaudeSDKClient", return_value=client):
+            with pytest.raises(PartialTurnError) as excinfo:
+                await manager.send_message("t1", "hello")
+        assert isinstance(excinfo.value.__cause__, ClaudeUnreachableError)
+
+    @pytest.mark.asyncio
+    async def test_plan_limit_is_still_returned_as_text(self):
+        """The scheduler pauses on the notice text, so it must not become an exception."""
+        manager = ClaudeManager(_make_config())
+        client = _FakeClaudeSDKClient()
+        client.set_responses(self._api_failure("rate_limit"))
+        with patch("src.claude_client.ClaudeSDKClient", return_value=client):
+            result = await manager.send_message("t1", "hello")
+        assert "API Error" in result.text
 
     @pytest.mark.asyncio
     async def test_retry_when_failure_before_any_tool_call(self):
