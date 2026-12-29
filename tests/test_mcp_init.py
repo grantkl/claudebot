@@ -251,3 +251,15 @@ class TestBuildMcpServersSelfReview:
 
         assert "self_review" not in AUTHORIZED_MCP_SERVERS
         assert "self_review" not in EVERYONE_MCP_SERVERS
+
+
+class TestBuildMcpServersImageSearch:
+    @pytest.mark.parametrize("key,present", [("test-key", True), ("", False)])
+    def test_loaded_only_with_serpapi_key(self, key, present):
+        with patch.dict("os.environ", {"SERPAPI_API_KEY": key}), \
+             patch.dict(sys.modules, {"src.mcp.image_search_server": MagicMock()}):
+            assert ("image_search" in build_mcp_servers()) is present
+
+    def test_not_available_to_lower_tiers(self):
+        from src.authorized_users import AUTHORIZED_MCP_SERVERS, EVERYONE_MCP_SERVERS
+        assert "image_search" not in AUTHORIZED_MCP_SERVERS | EVERYONE_MCP_SERVERS

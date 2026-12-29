@@ -29,6 +29,7 @@ docker compose logs -f claudebot
 | `SCHEDULER_ENABLED=true` | Autonomous cron/interval tasks | `SCHEDULER_TASKS_FILE`, `SCHEDULER_TIMEZONE` |
 | `FLIGHTS_ENABLED=true` | Flight search + price watches | `AMADEUS_CLIENT_ID`, `AMADEUS_CLIENT_SECRET` |
 | `SEATS_AERO_API_KEY` | Award flight availability search (superuser) | Partner API key from seats.aero |
+| `SERPAPI_API_KEY` | Reverse image search (superuser); optional Google Flights fallback | API key from serpapi.com |
 | `PLAYWRIGHT_ENABLED=true` | Browser automation (superuser) | Runs headless via npx |
 | `FB_MARKETPLACE_ENABLED=true` | Facebook Marketplace search (superuser) | Cookie export: `python scripts/fb-cookies-export.py` |
 | `STOCKS_ENABLED=true` | Stock quotes, options chains, technicals (all tiers) | No API key required |

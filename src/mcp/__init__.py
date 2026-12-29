@@ -105,6 +105,12 @@ def build_mcp_servers() -> dict[str, McpServerConfig]:
             "env": gf_env,
         }
 
+    if os.environ.get("SERPAPI_API_KEY", ""):
+        from .image_search_server import IMAGE_SEARCH_TOOLS
+        servers["image_search"] = create_sdk_mcp_server(
+            name="image_search", version="1.0.0", tools=IMAGE_SEARCH_TOOLS
+        )
+
     seats_aero_key = os.environ.get("SEATS_AERO_API_KEY", "")
     if seats_aero_key:
         from .seats_aero_server import SEATS_AERO_TOOLS
