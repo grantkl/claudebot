@@ -53,7 +53,7 @@ Three tiers, determined by `SUPERUSER_IDS` and `AUTHORIZED_USER_IDS` env vars. N
 
 | Tier | Model | MCP Servers | Blocked Tools | Rate Limited |
 |---|---|---|---|---|
-| Superuser | opus | sonos + homekit + gmail + calendar + scheduler + flights + flight_watch + seats_aero + stocks + web_search + shopping_list + webull + self_review | None | No |
+| Superuser | opus | sonos + homekit + gmail + calendar + scheduler + flights + flight_watch + seats_aero + stocks + web_search + shopping_list + webull + self_review + image_search | None | No |
 | Authorized | sonnet | sonos + homekit + flights + flight_watch + scheduler + stocks + web_search + shopping_list | Bash, Read, Edit, Write, Glob, Grep | No |
 | Everyone else | haiku | stocks + web_search | Bash, Read, Edit, Write, Glob, Grep | Yes |
 
@@ -99,6 +99,7 @@ When `ENABLE_MCP=true`, MCP servers are built once at startup and selectively in
 - **Flights** — conditionally loaded when `FLIGHTS_ENABLED=true`; subprocess stdio MCP server (`@privilegemendes/amadeus-mcp-server`) using the official Amadeus API. Available to superuser and authorized tiers (not free-tier users, since API calls have cost). Tools: search-flights, search-airports, flight-price-analysis, flight-inspiration, airport-routes, nearest-airports.
 - **Flight Watch** — conditionally loaded when `FLIGHTS_ENABLED=true`; manages flight price watches with automatic periodic checks. Supports both route-based watches (origin/destination on flexible dates) and specific flight tracking by airline and flight number for booked itineraries. Superuser and authorized tiers. Tools: flight_watch_add, flight_watch_list, flight_watch_remove, flight_watch_record, flight_watch_history.
 - **Seats Aero** — conditionally loaded when `SEATS_AERO_API_KEY` is set; searches award flight availability across 24 loyalty programs via the seats.aero Partner API. Independent of FLIGHTS_ENABLED. Superuser-only. Tools: award_search, award_trip_details.
+- **Image Search** — conditionally loaded when `SERPAPI_API_KEY` is set; reverse image search with Google Lens via SerpApi. Needs a public image URL. Shares its monthly search quota with Google Flights. Superuser-only. Tools: reverse_image_search.
 - **Playwright CLI** — available when `PLAYWRIGHT_ENABLED=true`; provides browser automation via `@playwright/cli` (invoked through Bash, not MCP). Superuser-only. Commands: `playwright-cli open`, `playwright-cli goto <url>`, `playwright-cli snapshot`, `playwright-cli click <ref>`, `playwright-cli screenshot`, `playwright-cli close`, etc. System prompt is injected when the env var is set.
 - **Shopping List** — conditionally loaded when `SHOPPING_LIST_ENABLED=true`; manages a shared shopping list with JSON persistence and recipe storage. Available to superuser and authorized tiers. Tools: shopping_list_add, shopping_list_view, shopping_list_remove, shopping_list_check, shopping_list_uncheck, shopping_list_clear, recipe_save, recipe_list, recipe_view, recipe_delete.
 - **Stocks** — conditionally loaded when `STOCKS_ENABLED=true`; provides real-time stock quotes, options chains, technical indicators, and short squeeze analysis via yfinance + FINRA + optional Finnhub. No required API key (Finnhub is optional via `FINNHUB_API_KEY` for cross-reference). Available to all tiers. Tools: stock_quote, options_expirations, options_chain, stock_technicals, short_interest, short_volume, squeeze_score, squeeze_screener.
@@ -202,6 +203,7 @@ Required env vars: `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN`. All others are optional
 - `AMADEUS_CLIENT_SECRET` — Amadeus API client secret
 - `FLIGHT_WATCH_FILE` — path to flight watch data file (default `data/flight_watches.json`)
 - `SEATS_AERO_API_KEY` — seats.aero Partner API key for award flight availability search
+- `SERPAPI_API_KEY` — SerpApi key; enables reverse image search and is passed to the Google Flights MCP as an optional fallback
 - `PLAYWRIGHT_ENABLED` — set to `true` to enable the Playwright CLI browser automation (via Bash, not MCP)
 - `STOCKS_ENABLED` — set to `true` to enable the stock market data MCP
 - `FINNHUB_API_KEY` — optional Finnhub API key for short-interest cross-reference in the stocks MCP (free tier at https://finnhub.io)

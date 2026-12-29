@@ -351,6 +351,32 @@ class ClaudeManager:
                 " Use award_trip_details to get flight segments,"
                 " times, and booking links for a specific result from a cached search."
             )
+        if "image_search" in mcp_servers:
+            system_prompt += (
+                "\n\nYou have reverse image search (Google Lens) via the"
+                " reverse_image_search MCP tool. Use it to identify a house,"
+                " product or place from a photo, instead of opening Google Lens"
+                " in the browser, which gets blocked. It needs a direct, public"
+                " image URL. Compare the photos before calling a result a match."
+                " Searches come from a limited monthly SerpApi quota, shared with"
+                " flight search."
+            )
+            if superuser:
+                system_prompt += (
+                    " The same key (SERPAPI_API_KEY) also covers Google Search:"
+                    " if Google blocks the browser, call"
+                    " https://serpapi.com/search.json with engine=google from"
+                    " Bash. Never print the key."
+                )
+        if superuser:
+            system_prompt += (
+                "\n\nCHECK WHAT WE ALREADY HAVE: Before saying a capability is"
+                " missing, suggesting the user sign up for or install something,"
+                " or giving up because a tool is blocked, check your deferred"
+                " tools, the environment variable names (names only, never"
+                " values), the installed programs and the integrations in the"
+                " code. A key set up for one tool may also work for another job."
+            )
         if mcp_server_names and "fb_marketplace" in mcp_server_names:
             system_prompt += (
                 "\n\nYou have access to Facebook Marketplace search via MCP tools."

@@ -992,6 +992,26 @@ class TestClaudeManager:
         assert "Playwright" not in options.system_prompt
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("superuser", [True, False])
+    @pytest.mark.parametrize("names", [{"image_search", "sonos"}, {"sonos"}])
+    async def test_image_search_and_existing_tools_guidance(self, superuser, names):
+        manager = ClaudeManager(_make_config())
+        manager._mcp_servers = {"sonos": "sonos_srv", "image_search": "img_srv"}
+        fake_client = _FakeClaudeSDKClient()
+        fake_client.set_responses([
+            _FakeAssistantMessage(content=[_FakeTextBlock(text="hi")]),
+            _FakeResultMessage(),
+        ])
+        with patch("src.claude_client.ClaudeSDKClient", return_value=fake_client) as mock_cls:
+            await manager.send_message("t1", "hello", mcp_server_names=names, superuser=superuser)
+        prompt = mock_cls.call_args.kwargs["options"].system_prompt
+        has_search = "image_search" in names
+        assert ("reverse_image_search" in prompt) is has_search
+        # Lower tiers must not be told about keys or how to look for them.
+        assert ("CHECK WHAT WE ALREADY HAVE" in prompt) is superuser
+        assert ("SERPAPI_API_KEY" in prompt) is (has_search and superuser)
+
+    @pytest.mark.asyncio
     async def test_screenshot_tool_use_block_paths_appended_to_response(self):
         config = _make_config()
         manager = ClaudeManager(config)
