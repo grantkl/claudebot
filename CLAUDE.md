@@ -43,6 +43,10 @@ Slack Event (mention or DM)
   → Response split at 3900 chars → Slack reply
 ```
 
+**Progress and replies:** the reply is always a new message, because Slack doesn't notify on edits. While Claude works, `src/slack_progress.py` shows Slack's "is working on your request..." status. In DMs it also streams a list of steps (`chat.startStream`), with titles made from tool names only, never inputs. Short remarks Claude makes between tool calls go in that list instead of the reply; longer ones, and all remarks in channels, stay in the reply. Slack errors here never affect the turn. To turn the list off, pass `show_steps=False` in `slack_app.py`.
+
+**Refused requests:** the CLI reports an API failure as ordinary reply text. `invalid_request` (e.g. too large) is raised as `ClaudeRequestError`, so it is logged as failed and the user gets a clear message.
+
 ### Tiered Access Model
 
 Three tiers, determined by `SUPERUSER_IDS` and `AUTHORIZED_USER_IDS` env vars. Nobody is rejected outright.
@@ -172,14 +176,14 @@ The bot requires these OAuth scopes (configured at https://api.slack.com/apps un
 |---|---|
 | `app_mentions:read` | Receive @mention events |
 | `channels:history` | Read messages in public channels (thread context hydration) |
-| `chat:write` | Post replies |
+| `chat:write` | Post replies, status and live step lists |
 | `files:read` | Download file attachments (images, text files) |
 | `files:write` | Upload large code blocks as file snippets |
 | `groups:history` | Read messages in private channels |
 | `im:history` | Read DM messages |
 | `im:write` | Open DM conversations (scheduler task result delivery) |
 | `reactions:read` | Read reactions |
-| `reactions:write` | Add/remove hourglass reaction while processing |
+| `reactions:write` | Add/remove reactions |
 
 ## Configuration
 
