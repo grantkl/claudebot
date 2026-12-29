@@ -67,12 +67,20 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     ResultMessage,
     TextBlock,
+    ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
 )
 
 from . import auto_memory
 from .config import Config
-from .error_utils import ClaudeUnreachableError, PartialTurnError, classify_error
+from .error_utils import (
+    ClaudeRequestError,
+    ClaudeUnreachableError,
+    PartialTurnError,
+    classify_error,
+)
+from .slack_progress import SlackProgress
 
 logger = logging.getLogger(__name__)
 
@@ -190,7 +198,7 @@ class ClaudeManager:
     async def remove_session(self, thread_ts: str) -> None:
         await self._remove_session(thread_ts)
 
-    async def send_message(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, typed_text: str | None = None, auto_recall: bool = False, previous_reply: str | None = None, _retry: bool = True) -> SendMessageResult:
+    async def send_message(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, typed_text: str | None = None, auto_recall: bool = False, previous_reply: str | None = None, progress: SlackProgress | None = None, _retry: bool = True) -> SendMessageResult:
         # Set only when this turn may use the user's memories.
         memory_user = (
             user_id if "memory" in self._mcp_servers and "memory" in (mcp_server_names or ()) else None
@@ -218,7 +226,7 @@ class ClaudeManager:
                 disallowed_tools=disallowed_tools, authorized=authorized,
                 superuser=superuser, user_id=user_id, user_name=user_name,
                 typed_text=typed_text, auto_recall=auto_recall,
-                memory_user=memory_user, _retry=_retry,
+                memory_user=memory_user, progress=progress, _retry=_retry,
             )
             if typed:
                 typed.ready = True
@@ -454,7 +462,7 @@ class ClaudeManager:
             requester=requester,
         )
 
-    async def _send_message_impl(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, typed_text: str | None = None, auto_recall: bool = False, memory_user: str | None = None, _retry: bool = True) -> SendMessageResult:
+    async def _send_message_impl(self, thread_ts: str, text: str, thread_context: str | None = None, model: str | None = None, mcp_server_names: set[str] | None = None, images: list[tuple[str, bytes]] | None = None, disallowed_tools: list[str] | None = None, authorized: bool = False, superuser: bool = False, user_id: str | None = None, user_name: str | None = None, typed_text: str | None = None, auto_recall: bool = False, memory_user: str | None = None, progress: SlackProgress | None = None, _retry: bool = True) -> SendMessageResult:
         """Body of send_message; wrapped by send_message to manage _current_user_id contextvar."""
         while True:
             entry = self._sessions.get(thread_ts)
@@ -535,6 +543,8 @@ class ClaudeManager:
                     else:
                         await entry.client.query(query_text)
                     response_parts: list[str] = []
+                    # Where the text since the last tool call starts.
+                    text_start = 0
                     screenshot_paths: list[str] = []
                     used_shopping_list_view = False
                     stop_reason: str | None = None
@@ -552,6 +562,14 @@ class ClaudeManager:
                                         "Session %s tool_use: %s input=%s",
                                         thread_ts, block.name, input_summary,
                                     )
+                                    if progress:
+                                        # Text before a tool call is a remark, not the answer.
+                                        remark = "".join(response_parts[text_start:])
+                                        if block.name not in ("ExitPlanMode", "AskUserQuestion") and progress.comment(remark):
+                                            del response_parts[text_start:]
+                                        elif remark:
+                                            response_parts.append("\n\n")
+                                        progress.tool(block.id, block.name)
                                     if block.name == "ExitPlanMode":
                                         plan = block.input.get("plan", "")
                                         if plan:
@@ -571,13 +589,20 @@ class ClaudeManager:
                                             screenshot_paths.append(abs_path)
                                     elif "shopping_list_view" in block.name:
                                         used_shopping_list_view = True
+                                    text_start = len(response_parts)
                         elif isinstance(msg, ResultMessage):
                             stop_reason = getattr(msg, "stop_reason", None)
                             # The CLI reports an API failure as ordinary reply text.
                             if getattr(msg, "is_error", False) and api_error == "server_error":
                                 raise ClaudeUnreachableError(getattr(msg, "result", None) or "no details")
+                            if getattr(msg, "is_error", False) and api_error == "invalid_request":
+                                raise ClaudeRequestError(getattr(msg, "result", None) or "no details")
                             break
-                    text = "".join(response_parts)
+                        elif progress and isinstance(msg, UserMessage) and isinstance(msg.content, list):
+                            for block in msg.content:
+                                if isinstance(block, ToolResultBlock):
+                                    progress.tool_done(block.tool_use_id)
+                    text = "".join(response_parts).strip() if progress else "".join(response_parts)
                     logger.info(
                         "Session %s response: %d chars, %d tool_calls=%s, stop_reason=%s",
                         thread_ts, len(text), len(tool_calls), tool_calls or "[]", stop_reason,
@@ -612,7 +637,7 @@ class ClaudeManager:
                             images=images, disallowed_tools=disallowed_tools,
                             authorized=authorized, superuser=superuser,
                             user_id=user_id, user_name=user_name,
-                            typed_text=typed_text, auto_recall=auto_recall, _retry=False,
+                            typed_text=typed_text, auto_recall=auto_recall, progress=progress, _retry=False,
                         )
                     logger.exception(
                         "Error in Claude session for thread %s (retry exhausted) [%s]: %s",

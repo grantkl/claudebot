@@ -80,17 +80,16 @@ def _make_client():
     return client
 
 
-def _make_say(placeholder_ts="P001", channel="C001"):
-    """A say() mock that returns the dict shape needed for placeholder edits."""
-    return AsyncMock(return_value={"ts": placeholder_ts, "channel": channel})
+def _make_say():
+    return AsyncMock(return_value={"ts": "P001", "channel": "C001"})
 
 
 def _assert_sent_once(send_message, *args, **kwargs):
-    """Assert the one send_message call, ignoring the auto-memory params
-    (typed_text, auto_recall, previous_reply), which TestAutoMemoryParams covers."""
+    """Assert the one send_message call, ignoring the params that
+    TestAutoMemoryParams and TestProgress cover."""
     send_message.assert_called_once()
     call = send_message.call_args
-    sent = {k: v for k, v in call.kwargs.items() if k not in ("typed_text", "auto_recall", "previous_reply")}
+    sent = {k: v for k, v in call.kwargs.items() if k not in ("typed_text", "auto_recall", "previous_reply", "progress")}
     assert (call.args, sent) == (args, kwargs)
 
 
@@ -156,9 +155,6 @@ class TestSlackApp:
         handler = app._handlers["app_mention"]
         await handler(event=event, say=say, client=client)
 
-        # Placeholder posted
-        say.assert_called_once_with(text="_…_", thread_ts=event["ts"])
-
         # Claude called with stripped text and sonnet model for authorized user
         _assert_sent_once(
             claude_manager.send_message,
@@ -169,10 +165,9 @@ class TestSlackApp:
             user_name="TestUser",
         )
 
-        # Placeholder edited with response
-        client.chat_update.assert_called_once_with(
-            channel="C001", ts="P001", text="Claude response",
-        )
+        # Posted as a new message, since Slack doesn't notify on edits
+        say.assert_called_once_with(text="Claude response", thread_ts=event["ts"])
+        client.chat_update.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_dm_handler_only_processes_im_channel_type(self):
@@ -213,11 +208,9 @@ class TestSlackApp:
         handler = app._handlers["app_mention"]
         await handler(event=event, say=say, client=client)
 
-        # Placeholder posted, then edited with the error message
-        say.assert_called_once_with(text="_…_", thread_ts=event["ts"])
-        client.chat_update.assert_called_once_with(
-            channel="C001", ts="P001",
+        say.assert_called_once_with(
             text="Something unexpected went wrong. The error has been logged.",
+            thread_ts=event["ts"],
         )
 
     @pytest.mark.asyncio
@@ -687,9 +680,7 @@ class TestSlackApp:
         assert upload_kwargs["channel"] == "C001"
         assert upload_kwargs["filename"] == "code.python"
 
-        # Placeholder edited with the "[Code uploaded as file: ...]" stub text
-        update_text = client.chat_update.call_args.kwargs["text"]
-        assert "[Code uploaded as file:" in update_text
+        assert "[Code uploaded as file:" in say.call_args.kwargs["text"]
 
     @pytest.mark.asyncio
     async def test_unauthorized_user_gets_filesystem_tools_blocked(self):
@@ -1046,8 +1037,9 @@ class TestImagePathUpload:
         client = _make_client()
         with patch("src.slack_app.AsyncApp", _FakeAsyncApp):
             app = create_app(config, claude_manager, _make_rate_limiter())
+        client.say = _make_say()
         await app._handlers["app_mention"](
-            event=_make_event(user=user), say=_make_say(), client=client,
+            event=_make_event(user=user), say=client.say, client=client,
         )
         return client, img
 
@@ -1055,7 +1047,7 @@ class TestImagePathUpload:
     async def test_non_superuser_reply_path_is_not_uploaded(self, tmp_path):
         client, img = await self._reply(tmp_path, "U001", superuser_ids={"USUPER"})
         assert not any("file" in c.kwargs for c in client.files_upload_v2.call_args_list)
-        text = client.chat_update.call_args.kwargs["text"]
+        text = client.say.call_args.kwargs["text"]
         assert "[Screenshot:" not in text
 
     @pytest.mark.asyncio
@@ -1236,10 +1228,8 @@ class TestActivityRecording:
     @pytest.mark.asyncio
     async def test_failure_is_recorded_when_slack_is_down_too(self, activity_log_path):
         """The error reply can fail as well; the turn must still be recorded."""
-        client = _make_client()
-        client.chat_update = AsyncMock(side_effect=ConnectionError("slack down"))
         try:
-            await self._handle(client=client)
+            await self._handle(say=AsyncMock(side_effect=ConnectionError("slack down")))
         except ConnectionError:
             pass  # existing behavior: the handler lets this propagate
         [entry] = self._entries(activity_log_path)
@@ -1276,22 +1266,20 @@ class TestActivityRecording:
         assert entry["outcome"] == "ok"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("stage", ["history", "attachment", "placeholder"])
+    @pytest.mark.parametrize("stage", ["history", "attachment"])
     @pytest.mark.parametrize("user", ["USUPER", "UAUTH"])
     async def test_failure_before_claude_is_recorded_and_raised(self, activity_log_path, stage, user):
         down = AsyncMock(side_effect=ConnectionError("slack down"))
-        client, say, event = _make_client(), _make_say(), {}
+        client, say = _make_client(), _make_say()
         http_client = AsyncMock()
         http_client.__aenter__ = AsyncMock(return_value=http_client)
         http_client.__aexit__ = AsyncMock(return_value=False)
         if stage == "history":
             client.conversations_replies = down
             event = {"thread_ts": "1.0", "has_session": False}
-        elif stage == "attachment":
+        else:
             http_client.get = down
             event = {"files": [{"name": "a.txt", "mimetype": "text/plain", "url_private": "https://x/a"}]}
-        else:
-            say = down
         send = AsyncMock()
         with (
             patch("src.slack_app.httpx.AsyncClient", return_value=http_client),
@@ -1299,7 +1287,7 @@ class TestActivityRecording:
         ):
             await self._handle(user=user, send=send, client=client, say=say, **event)
         send.assert_not_called()
-        client.chat_update.assert_not_called()
+        say.assert_not_called()
         [entry] = self._entries(activity_log_path)
         assert entry["user_id"] == user
         assert entry["outcome"] == "failed"
@@ -1319,6 +1307,62 @@ class TestActivityRecording:
         blocker.write_text("")
         monkeypatch.setattr("src.activity_log.ACTIVITY_LOG_PATH", blocker / "activity.jsonl")
         with caplog.at_level("WARNING"):
-            client = await self._handle(send=AsyncMock(return_value=_mock_result("the reply")))
+            say = _make_say()
+            await self._handle(send=AsyncMock(return_value=_mock_result("the reply")), say=say)
         assert any(r.name == "src.activity_log" for r in caplog.records)
-        client.chat_update.assert_called_once_with(channel="C001", ts="P001", text="the reply")
+        say.assert_called_once_with(text="the reply", thread_ts="1234567890.000001")
+
+
+class TestProgress:
+    async def _run(self, send, channel_type, **event):
+        calls = []
+        client, say = _make_client(), _make_say()
+        for name in ("assistant_threads_setStatus", "chat_startStream", "chat_stopStream"):
+            getattr(client, name).side_effect = lambda _n=name, **kw: calls.append(_n) or {"ts": "S1"}
+        say.side_effect = lambda **kw: calls.append("reply")
+        manager = AsyncMock()
+        manager.send_message = send
+        manager.has_session = MagicMock(return_value="thread_ts" not in event)
+        client.conversations_replies = AsyncMock(return_value={"messages": event.pop("history", [])})
+        with patch("src.slack_app.AsyncApp", _FakeAsyncApp):
+            app = create_app(_make_config(), manager, _make_rate_limiter())
+        handler = app._handlers["message" if channel_type == "im" else "app_mention"]
+        await handler(event=_make_event(channel_type=channel_type, **event), say=say, client=client)
+        return calls, client, manager
+
+    @staticmethod
+    async def _one_step(*args, progress, **kwargs):
+        progress.tool("t1", "WebSearch")
+        await asyncio.sleep(0.05)
+        return _mock_result("answer")
+
+    @pytest.mark.asyncio
+    async def test_dm_closes_the_step_list_before_replying(self):
+        calls, _, _ = await self._run(self._one_step, "im")
+        assert calls == ["assistant_threads_setStatus", "chat_startStream", "chat_stopStream", "reply"]
+
+    @pytest.mark.asyncio
+    async def test_channel_shows_only_the_status(self):
+        calls, _, _ = await self._run(self._one_step, "channel")
+        assert calls == ["assistant_threads_setStatus", "reply"]
+
+    @pytest.mark.asyncio
+    async def test_failed_turn_closes_the_step_list_too(self):
+        async def fail(*args, progress, **kwargs):
+            await self._one_step(progress=progress)
+            raise RuntimeError("boom")
+
+        calls, _, _ = await self._run(fail, "im")
+        assert calls[-2:] == ["chat_stopStream", "reply"]
+
+    @pytest.mark.asyncio
+    async def test_step_lists_are_left_out_of_thread_history(self):
+        send = AsyncMock(return_value=_mock_result("ok"))
+        await self._run(send, "im", thread_ts="1.0", history=[
+            {"user": "U001", "text": "question"},
+            {"user": "B001", "text": "Done", "blocks": [{"type": "plan"}]},
+            {"user": "B001", "text": "the answer", "blocks": [{"type": "rich_text"}]},
+            {"user": "U001", "text": "hello"},
+        ])
+        assert "Done" not in send.call_args.kwargs["thread_context"]
+        assert send.call_args.kwargs["previous_reply"] == "the answer"

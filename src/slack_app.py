@@ -34,6 +34,7 @@ from .message_utils import (
     strip_bot_mention,
 )
 from .rate_limiter import RATE_LIMIT_MESSAGE, RateLimiter
+from .slack_progress import SlackProgress
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +136,11 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
                 "Thread hydration for %s: conversations_replies returned %d messages from channel %s",
                 thread_ts, len(messages), event["channel"],
             )
-            context_messages = messages[:-1]
+            # Leave out the bot's step lists: they aren't part of the conversation.
+            context_messages = [
+                m for m in messages[:-1]
+                if not any(b.get("type") == "plan" for b in m.get("blocks") or [])
+            ]
             if context_messages:
                 thread_context = format_thread_context(
                     context_messages, str(bot_info["id"])
@@ -210,32 +215,32 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
             except Exception:
                 user_names[user_id] = user_id
 
-        # Placeholder message — chat.update'd with the real reply when ready.
-        # This avoids the Slack client-side race where reaction-remove events
-        # render before the reply post does, creating a "no response" illusion.
-        placeholder_resp = await say(text="_…_", thread_ts=thread_ts)
-        placeholder_ts = placeholder_resp["ts"]
-        placeholder_channel = placeholder_resp.get("channel") or event["channel"]
-        logger.info(
-            "placeholder posted: event_id=%s placeholder_ts=%s channel=%s",
-            event_id, placeholder_ts, placeholder_channel,
+        # The reply is always a new message: Slack doesn't notify on edits.
+        # Others can read channels, so only DMs show the steps.
+        progress = SlackProgress(
+            client, event["channel"], thread_ts, show_steps=event.get("channel_type") == "im",
         )
+        progress.start()
 
         try:
-            result = await claude_manager.send_message(
-                thread_ts, cleaned_text, thread_context=thread_context,
-                model=model, mcp_server_names=mcp_server_names,
-                images=images if images else None,
-                disallowed_tools=disallowed_tools,
-                authorized=authorized,
-                superuser=superuser,
-                user_id=user_id,
-                user_name=user_names.get(user_id),
-                typed_text=typed_text,
-                # Memories are private: never recall them into a shared channel.
-                auto_recall=event.get("channel_type") == "im",
-                previous_reply=previous_reply,
-            )
+            try:
+                result = await claude_manager.send_message(
+                    thread_ts, cleaned_text, thread_context=thread_context,
+                    model=model, mcp_server_names=mcp_server_names,
+                    images=images if images else None,
+                    disallowed_tools=disallowed_tools,
+                    authorized=authorized,
+                    superuser=superuser,
+                    user_id=user_id,
+                    user_name=user_names.get(user_id),
+                    typed_text=typed_text,
+                    # Memories are private: never recall them into a shared channel.
+                    auto_recall=event.get("channel_type") == "im",
+                    previous_reply=previous_reply,
+                    progress=progress,
+                )
+            finally:
+                await progress.finish()
             response = result.text
 
             # Extract large code blocks and post as files
@@ -277,25 +282,15 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
                 store = _get_store()
                 items = store.get_items()
                 blocks = build_shopping_list_blocks(items)
-                await client.chat_update(
-                    channel=placeholder_channel, ts=placeholder_ts,
-                    text=post_text or " ", blocks=blocks,
-                )
+                await say(text=post_text or " ", blocks=blocks, thread_ts=thread_ts)
             else:
                 chunks = split_message(post_text) if post_text else []
-                first = chunks[0] if chunks else "_(no response)_"
-                await client.chat_update(
-                    channel=placeholder_channel, ts=placeholder_ts, text=first,
-                )
-                for chunk in chunks[1:]:
+                for chunk in chunks or ["_(no response)_"]:
                     await say(text=chunk, thread_ts=thread_ts)
             activity["outcome"] = "rate_limited" if plan_limit_notice(response) else "ok"
         except Exception as exc:
             activity.update(_failure(exc))  # first: the reply below can fail too
-            await client.chat_update(
-                channel=placeholder_channel, ts=placeholder_ts,
-                text=format_error_message(exc),
-            )
+            await say(text=format_error_message(exc), thread_ts=thread_ts)
             logger.exception("Error handling message in thread %s event_id=%s", thread_ts, event_id)
 
     @app.event("app_mention")

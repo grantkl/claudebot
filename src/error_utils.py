@@ -55,6 +55,10 @@ class ClaudeUnreachableError(Exception):
     """
 
 
+class ClaudeRequestError(Exception):
+    """Claude refused the request itself, e.g. because it was too large."""
+
+
 def is_claude_unreachable(error: BaseException) -> bool:
     """Whether *error* means Claude was unreachable, including partway through a turn."""
     if isinstance(error, PartialTurnError):
@@ -85,13 +89,25 @@ def classify_error(error: Exception) -> ClassifiedError:
     error_str = str(error)
     error_str_lower = error_str.lower()
 
+    if isinstance(error, ClaudeRequestError):
+        return ClassifiedError(
+            category="api_error",
+            user_message=_refused_message(error),
+            log_message=f"Claude refused the request: {_truncate(error_str, 300)}",
+            retryable=False,
+        )
+
     if isinstance(error, PartialTurnError):
-        tools = ", ".join(_tool_name(c) for c in error.tool_calls)
+        cause = error.__cause__
+        problem = (
+            _refused_message(cause) if isinstance(cause, ClaudeRequestError)
+            else "Something went wrong partway through your request."
+        )
+        tools = ", ".join(dict.fromkeys(_tool_name(c) for c in error.tool_calls))
         return ClassifiedError(
             category="partial_completion",
             user_message=(
-                "Something went wrong partway through your request, after I had"
-                f" already used these tools: {tools}. Some actions may have"
+                f"{problem} I had already used these tools: {tools}. Some actions may have"
                 " completed. Please check before asking me to try again."
             ),
             log_message=f"PartialTurnError: {_truncate(error_str, 300)} (cause: {error.__cause__!r})",
@@ -214,6 +230,12 @@ def classify_error(error: Exception) -> ClassifiedError:
         log_message=f"Unclassified error ({error_type}): {_truncate(error_str, 300)}",
         retryable=False,
     )
+
+
+def _refused_message(error: ClaudeRequestError) -> str:
+    if "too large" in str(error).lower():
+        return "This conversation got too large for Claude, usually because of images."
+    return "Claude couldn't accept this request."
 
 
 def _get_http_error_reason(error: Exception) -> str:

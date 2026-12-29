@@ -33,6 +33,16 @@ class _FakeToolUseBlock:
 
 
 @dataclass
+class _FakeToolResultBlock:
+    tool_use_id: str
+
+
+@dataclass
+class _FakeUserMessage:
+    content: list | str
+
+
+@dataclass
 class _FakeResultMessage:
     stop_reason: str = "end_turn"
     is_error: bool = False
@@ -70,6 +80,8 @@ _mock_sdk.AssistantMessage = _FakeAssistantMessage
 _mock_sdk.TextBlock = _FakeTextBlock
 _mock_sdk.ToolUseBlock = _FakeToolUseBlock
 _mock_sdk.ResultMessage = _FakeResultMessage
+_mock_sdk.ToolResultBlock = _FakeToolResultBlock
+_mock_sdk.UserMessage = _FakeUserMessage
 
 # Temporarily inject mock SDK for import, then restore only the claude_agent_sdk
 # entry so that src.claude_client remains cached with mock types while other test
@@ -82,7 +94,12 @@ sys.modules["claude_agent_sdk"] = _mock_sdk
 sys.modules.pop("src.claude_client", None)
 
 from src.claude_client import ClaudeManager, SendMessageResult, SessionEntry  # noqa: E402
-from src.error_utils import ClaudeUnreachableError, PartialTurnError, classify_error  # noqa: E402
+from src.error_utils import (  # noqa: E402
+    ClaudeRequestError,
+    ClaudeUnreachableError,
+    PartialTurnError,
+    classify_error,
+)
 
 if _orig_sdk is not None:
     sys.modules["claude_agent_sdk"] = _orig_sdk
@@ -257,6 +274,62 @@ class TestClaudeManager:
             with pytest.raises(PartialTurnError) as excinfo:
                 await manager.send_message("t1", "hello")
         assert isinstance(excinfo.value.__cause__, ClaudeUnreachableError)
+
+    @pytest.mark.asyncio
+    async def test_refused_request_is_a_failure_not_reply_text(self):
+        """A too-large request used to be glued onto Claude's last remark and logged as ok."""
+        manager = ClaudeManager(_make_config())
+        client = _FakeClaudeSDKClient()
+        notice = "Request too large (max 32MB)."
+        client.set_responses([
+            _FakeAssistantMessage(content=[
+                _FakeTextBlock(text="Checking the frames."), _FakeToolUseBlock(name="Read", input={}),
+                _FakeToolUseBlock(name="Read", input={}),
+            ]),
+            _FakeAssistantMessage(content=[_FakeTextBlock(text=notice)], error="invalid_request"),
+            _FakeResultMessage(is_error=True, result=notice),
+        ])
+        with patch("src.claude_client.ClaudeSDKClient", return_value=client):
+            with pytest.raises(PartialTurnError) as excinfo:
+                await manager.send_message("t1", "hello")
+        assert isinstance(excinfo.value.__cause__, ClaudeRequestError)
+        message = classify_error(excinfo.value).user_message
+        assert "too large" in message
+        assert "tools: Read." in message
+
+    @staticmethod
+    async def _reply_with_progress(messages, shown=True):
+        progress = MagicMock()
+        progress.comment.return_value = shown
+        client = _FakeClaudeSDKClient()
+        client.set_responses([*messages, _FakeResultMessage()])
+        with patch("src.claude_client.ClaudeSDKClient", return_value=client):
+            result = await ClaudeManager(_make_config()).send_message("t1", "hello", progress=progress)
+        return result.text, progress
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("shown,expected", [(True, "The answer"), (False, "Looking.\n\nThe answer")])
+    async def test_remarks_between_steps_leave_the_reply_only_if_shown(self, shown, expected):
+        text, progress = await self._reply_with_progress([
+            _FakeAssistantMessage(content=[_FakeTextBlock(text="Looking.")]),
+            _FakeAssistantMessage(content=[_FakeToolUseBlock(name="Read", input={}, id="a")]),
+            _FakeUserMessage(content=[_FakeToolResultBlock(tool_use_id="a")]),
+            _FakeAssistantMessage(content=[_FakeTextBlock(text="The "), _FakeTextBlock(text="answer")]),
+        ], shown)
+        assert text == expected
+        progress.comment.assert_called_once_with("Looking.")
+        progress.tool.assert_called_once_with("a", "Read")
+        progress.tool_done.assert_called_once_with("a")
+
+    @pytest.mark.asyncio
+    async def test_text_introducing_a_question_stays_in_the_reply(self):
+        question = {"questions": [{"question": "Which one?", "options": []}]}
+        text, _ = await self._reply_with_progress([
+            _FakeAssistantMessage(content=[
+                _FakeTextBlock(text="Two matches."), _FakeToolUseBlock(name="AskUserQuestion", input=question),
+            ]),
+        ])
+        assert "Two matches." in text and "Which one?" in text
 
     @pytest.mark.asyncio
     async def test_plan_limit_is_still_returned_as_text(self):
