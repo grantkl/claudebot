@@ -1,6 +1,9 @@
 server {
     listen 8080;
 
+    # The Claude API's own limit. nginx defaults to 1 MB, which a few images exceed.
+    client_max_body_size 32m;
+
     # Re-resolve api.anthropic.com via Docker's DNS instead of caching the
     # address from nginx startup. After a power outage nginx can boot before
     # upstream DNS is healthy and pin a bogus address (e.g. the router) forever.
