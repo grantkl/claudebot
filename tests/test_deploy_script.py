@@ -92,3 +92,10 @@ class TestComposeDns:
         assert services["auth-proxy"]["dns"] == services["claudebot"]["dns"] == ["1.1.1.1", "8.8.8.8"]
         # Public DNS can't resolve this name; HomeKit and Webull need it.
         assert "host.docker.internal:host-gateway" in services["claudebot"]["extra_hosts"]
+
+
+class TestProxyBodySize:
+    def test_proxy_accepts_requests_as_large_as_the_api_does(self) -> None:
+        """nginx refuses bodies over 1 MB by default, which a few images exceed."""
+        conf = (REPO_ROOT / "proxy" / "default.conf.template").read_text()
+        assert re.search(r"^\s*client_max_body_size 32m;", conf, re.MULTILINE)
