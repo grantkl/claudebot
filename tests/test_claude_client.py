@@ -1406,6 +1406,8 @@ class TestMcpServersStayConnected:
         # Limited to the tier's servers, with schemas deferred via tool search.
         assert options.mcp_servers == {"scheduler": "s", "sonos": "so"}
         assert options.env["ENABLE_TOOL_SEARCH"] == "true"
+        # The SDK's 1 MB default ended sessions that opened a large image.
+        assert options.max_buffer_size == 32 * 1024 * 1024
         client.toggle_mcp_server.assert_not_awaited()
 
 

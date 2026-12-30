@@ -1352,8 +1352,9 @@ class TestProgress:
             await self._one_step(progress=progress)
             raise RuntimeError("boom")
 
-        calls, _, _ = await self._run(fail, "im")
+        calls, client, _ = await self._run(fail, "im")
         assert calls[-2:] == ["chat_stopStream", "reply"]
+        assert client.chat_stopStream.call_args.kwargs["chunks"][-1]["title"] == "Stopped"
 
     @pytest.mark.asyncio
     async def test_step_lists_are_left_out_of_thread_history(self):

@@ -75,6 +75,7 @@ class SlackProgress:
         self._extra = 0  # steps beyond MAX_STEPS
         self._wake = asyncio.Event()
         self._stopping = False
+        self._final_title = "Done"
         self._list_ts: str | None = None
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -83,11 +84,12 @@ class SlackProgress:
         if self._show_steps:
             self._tasks.append(asyncio.create_task(self._send_steps()))
 
-    async def finish(self) -> None:
+    async def finish(self, title: str = "Done") -> None:
         """Close the list. Call before posting the reply, which clears the status."""
         status_task, *step_tasks = self._tasks
         status_task.cancel()
         self._stopping = True
+        self._final_title = title
         self._wake.set()
         await asyncio.gather(status_task, *step_tasks, return_exceptions=True)
 
@@ -170,7 +172,7 @@ class SlackProgress:
                 if not self._stopping:
                     await asyncio.sleep(UPDATE_INTERVAL_SECONDS)
             if self._list_ts is not None:
-                await self._stop_list("Done")
+                await self._stop_list(self._final_title)
         except Exception as exc:
             logger.warning("Couldn't update the Slack step list: %s", exc)
         finally:
