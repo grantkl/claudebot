@@ -223,6 +223,7 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
         progress.start()
 
         try:
+            finished = False
             try:
                 result = await claude_manager.send_message(
                     thread_ts, cleaned_text, thread_context=thread_context,
@@ -239,8 +240,9 @@ def create_app(config: Config, claude_manager: ClaudeManager, rate_limiter: Rate
                     previous_reply=previous_reply,
                     progress=progress,
                 )
+                finished = True
             finally:
-                await progress.finish()
+                await progress.finish("Done" if finished else "Stopped")
             response = result.text
 
             # Extract large code blocks and post as files

@@ -89,6 +89,8 @@ CAPTURE_IDLE_SECONDS = 600
 # How long shutdown waits for outstanding captures.
 CAPTURE_SHUTDOWN_TIMEOUT_SECONDS = 8
 CAPTURE_MAX_ATTEMPTS = 3
+# Largest message accepted from the CLI: the API's own request limit.
+MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 
 
 def _format_ask_user_question(tool_input: dict) -> str:
@@ -472,6 +474,9 @@ class ClaudeManager:
                 # model decides the skill applies.
                 setting_sources=["project"],
                 skills="all",
+                # The SDK allows 1 MB per message by default and ends the session
+                # when one is larger, which a single opened image can be.
+                max_buffer_size=MAX_MESSAGE_BYTES,
             )
         )
         # Bind this session's requester holder into the context the SDK's
